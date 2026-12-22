@@ -62,6 +62,22 @@ static void close_gem_handle(int fd, uint32_t handle) {
     ioctl(fd, DRM_IOCTL_GEM_CLOSE, &arg);
 }
 
+static int plane_is_primary(int fd, uint32_t plane_id) {
+    drmModeObjectProperties *props = drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
+    if (!props) return 0;
+    int is_primary = 0;
+    for (uint32_t j = 0; j < props->count_props && !is_primary; j++) {
+        drmModePropertyRes *pr = drmModeGetProperty(fd, props->props[j]);
+        if (!pr) continue;
+        if (strcmp(pr->name, "type") == 0 && props->prop_values[j] == DRM_PLANE_TYPE_PRIMARY) {
+            is_primary = 1;
+        }
+        drmModeFreeProperty(pr);
+    }
+    drmModeFreeObjectProperties(props);
+    return is_primary;
+}
+
 static uint32_t discover_primary_plane_id(int fd, uint32_t crtc_id, uint32_t crtc_idx) {
     drmModePlaneRes *pres = drmModeGetPlaneResources(fd);
     if (!pres) return 0;
@@ -70,21 +86,9 @@ static uint32_t discover_primary_plane_id(int fd, uint32_t crtc_id, uint32_t crt
     for (uint32_t i = 0; i < pres->count_planes && !found_plane; i++) {
         drmModePlane *p = drmModeGetPlane(fd, pres->planes[i]);
         if (!p) continue;
-        if ((p->possible_crtcs & crtc_bit) && (p->crtc_id == crtc_id || p->crtc_id == 0)) {
-            drmModeObjectProperties *props = drmModeObjectGetProperties(fd, p->plane_id, DRM_MODE_OBJECT_PLANE);
-            if (props) {
-                for (uint32_t j = 0; j < props->count_props; j++) {
-                    drmModePropertyRes *pr = drmModeGetProperty(fd, props->props[j]);
-                    if (pr) {
-                        if (strcmp(pr->name, "type") == 0 && props->prop_values[j] == DRM_PLANE_TYPE_PRIMARY) {
-                            found_plane = p->plane_id;
-                        }
-                        drmModeFreeProperty(pr);
-                    }
-                    if (found_plane) break;
-                }
-                drmModeFreeObjectProperties(props);
-            }
+        int eligible = (p->possible_crtcs & crtc_bit) && (p->crtc_id == crtc_id || p->crtc_id == 0);
+        if (eligible && plane_is_primary(fd, p->plane_id)) {
+            found_plane = p->plane_id;
         }
         drmModeFreePlane(p);
     }
@@ -111,6 +115,47 @@ static uint32_t find_primary_plane_fb(int fd, uint32_t crtc_id, uint32_t *out_pl
     return 0;
 }
 
+static int find_active_crtc(int fd, drmModeRes *res, const char *want_output,
+                            uint32_t *out_crtc, uint32_t *out_idx,
+                            uint32_t *out_w, uint32_t *out_h, uint32_t *out_hz) {
+    for (int ci = 0; ci < res->count_connectors; ci++) {
+        drmModeConnector *conn = drmModeGetConnector(fd, res->connectors[ci]);
+        if (!conn) continue;
+
+        int connected = (conn->connection == DRM_MODE_CONNECTED && conn->encoder_id != 0);
+        uint32_t enc_id = conn->encoder_id;
+        char cname[64];
+        snprintf(cname, sizeof(cname), "%s-%u", conn_type_name(conn->connector_type), conn->connector_type_id);
+        drmModeFreeConnector(conn);
+        if (!connected) continue;
+        if (want_output && want_output[0] && strcmp(cname, want_output) != 0) continue;
+
+        drmModeEncoder *enc = drmModeGetEncoder(fd, enc_id);
+        if (!enc) continue;
+        uint32_t crtc_id = enc->crtc_id;
+        drmModeFreeEncoder(enc);
+        if (!crtc_id) continue;
+
+        for (int k = 0; k < res->count_crtcs; k++) {
+            if (res->crtcs[k] != crtc_id) continue;
+            drmModeCrtc *crtc = drmModeGetCrtc(fd, crtc_id);
+            if (!crtc) break;
+            int valid = crtc->mode_valid;
+            if (valid) {
+                *out_crtc = crtc_id;
+                *out_idx = (uint32_t)k;
+                *out_w = crtc->width;
+                *out_h = crtc->height;
+                *out_hz = crtc->mode.vrefresh ? crtc->mode.vrefresh : 60;
+            }
+            drmModeFreeCrtc(crtc);
+            if (valid) return 1;
+            break;
+        }
+    }
+    return 0;
+}
+
 kms_cap *kms_cap_open(const char *want_output, kms_info *out_info) {
     char devpath[64];
     for (int card = 0; card < 8; card++) {
@@ -126,41 +171,10 @@ kms_cap *kms_cap_open(const char *want_output, kms_info *out_info) {
 
         uint32_t chosen_crtc = 0, chosen_idx = 0;
         uint32_t chosen_w = 0, chosen_h = 0, chosen_hz = 60;
-
-        for (int ci = 0; ci < res->count_connectors; ci++) {
-            drmModeConnector *conn = drmModeGetConnector(fd, res->connectors[ci]);
-            if (!conn) continue;
-            if (conn->connection == DRM_MODE_CONNECTED && conn->encoder_id) {
-                char cname[64];
-                snprintf(cname, sizeof(cname), "%s-%u", conn_type_name(conn->connector_type), conn->connector_type_id);
-                drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoder_id);
-                if (enc && enc->crtc_id) {
-                    int match = (!want_output || !want_output[0] || strcmp(cname, want_output) == 0);
-                    if (match) {
-                        for (int k = 0; k < res->count_crtcs; k++) {
-                            if (res->crtcs[k] == enc->crtc_id) {
-                                drmModeCrtc *crtc = drmModeGetCrtc(fd, enc->crtc_id);
-                                if (crtc && crtc->mode_valid) {
-                                    chosen_crtc = enc->crtc_id;
-                                    chosen_idx = (uint32_t)k;
-                                    chosen_w = crtc->width;
-                                    chosen_h = crtc->height;
-                                    chosen_hz = crtc->mode.vrefresh ? crtc->mode.vrefresh : 60;
-                                }
-                                if (crtc) drmModeFreeCrtc(crtc);
-                                break;
-                            }
-                        }
-                    }
-                    drmModeFreeEncoder(enc);
-                }
-            }
-            drmModeFreeConnector(conn);
-            if (chosen_crtc) break;
-        }
+        int found = find_active_crtc(fd, res, want_output, &chosen_crtc, &chosen_idx, &chosen_w, &chosen_h, &chosen_hz);
         drmModeFreeResources(res);
 
-        if (!chosen_crtc) { close(fd); continue; }
+        if (!found) { close(fd); continue; }
 
         uint32_t primary_plane = discover_primary_plane_id(fd, chosen_crtc, chosen_idx);
 

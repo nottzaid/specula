@@ -199,6 +199,46 @@ find_mem_type :: proc(mp: ^vk.PhysicalDeviceMemoryProperties, bits: u32, prefer_
 	return 0, false
 }
 
+@(private = "file")
+find_queue_families :: proc(pd: vk.PhysicalDevice) -> (enc_fam, comp_fam: u32, ok: bool) {
+	qcount: u32 = 0
+	vk.GetPhysicalDeviceQueueFamilyProperties(pd, &qcount, nil)
+	if qcount == 0 do return 0, 0, false
+	qprops := make([]vk.QueueFamilyProperties, qcount)
+	defer delete(qprops)
+	vk.GetPhysicalDeviceQueueFamilyProperties(pd, &qcount, raw_data(qprops))
+
+	ef: i32 = -1
+	cf: i32 = -1
+	cf_fallback: i32 = -1
+	for qi in 0..<qcount {
+		fl := qprops[qi].queueFlags
+		if .VIDEO_ENCODE_KHR in fl && ef < 0 do ef = i32(qi)
+		if .COMPUTE not_in fl do continue
+		if .GRAPHICS not_in fl && cf < 0 {
+			cf = i32(qi) // Dedicated async compute queue (zero 3D queue contention!)
+		} else if cf_fallback < 0 {
+			cf_fallback = i32(qi)
+		}
+	}
+	if cf < 0 do cf = cf_fallback
+	if ef < 0 || cf < 0 do return 0, 0, false
+	return u32(ef), u32(cf), true
+}
+
+@(private = "file")
+device_has_extension :: proc(pd: vk.PhysicalDevice, want: cstring) -> bool {
+	cnt: u32 = 0
+	if vk.EnumerateDeviceExtensionProperties(pd, nil, &cnt, nil) != .SUCCESS || cnt == 0 do return false
+	props := make([]vk.ExtensionProperties, cnt)
+	defer delete(props)
+	if vk.EnumerateDeviceExtensionProperties(pd, nil, &cnt, raw_data(props)) != .SUCCESS do return false
+	for &ep in props {
+		if cstring(&ep.extensionName[0]) == want do return true
+	}
+	return false
+}
+
 vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 	gipa := load_vk_get_instance_proc_addr()
 	if gipa == nil do return false
@@ -225,51 +265,24 @@ vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 		return false
 	}
 
-	// Find physical device with VIDEO_ENCODE_KHR + COMPUTE queues (prefer matching LUID on hybrid Windows laptops!)
+	// Pick physical device with VIDEO_ENCODE_KHR + COMPUTE (prefer matching LUID on hybrid laptops)
 	found := false
 	for pass in 0..<2 {
-		if found do break
-		if pass == 0 && want_luid == nil do continue
-		for di in 0..<dev_count {
-			pd := devs[di]
-			if pass == 0 && want_luid != nil {
+		if found || (pass == 0 && want_luid == nil) do continue
+		for pd in devs[:dev_count] {
+			if pass == 0 {
 				idp := vk.PhysicalDeviceIDProperties{sType = .PHYSICAL_DEVICE_ID_PROPERTIES}
 				p2 := vk.PhysicalDeviceProperties2{sType = .PHYSICAL_DEVICE_PROPERTIES_2, pNext = &idp}
 				vk.GetPhysicalDeviceProperties2(pd, &p2)
-				if !idp.deviceLUIDValid || idp.deviceLUID != want_luid^ {
-					continue
-				}
+				if !idp.deviceLUIDValid || idp.deviceLUID != want_luid^ do continue
 			}
-			qcount: u32 = 0
-			vk.GetPhysicalDeviceQueueFamilyProperties(pd, &qcount, nil)
-			qprops := make([]vk.QueueFamilyProperties, qcount)
-			defer delete(qprops)
-			vk.GetPhysicalDeviceQueueFamilyProperties(pd, &qcount, raw_data(qprops))
-
-			enc_fam: i32 = -1
-			comp_fam: i32 = -1
-			comp_fallback: i32 = -1
-			for qi in 0..<qcount {
-				fl := qprops[qi].queueFlags
-				if .VIDEO_ENCODE_KHR in fl && enc_fam < 0 {
-					enc_fam = i32(qi)
-				}
-				if .COMPUTE in fl {
-					if .GRAPHICS not_in fl && comp_fam < 0 {
-						comp_fam = i32(qi) // Dedicated async compute queue (zero 3D queue contention!)
-					} else if comp_fallback < 0 {
-						comp_fallback = i32(qi)
-					}
-				}
-			}
-			if comp_fam < 0 do comp_fam = comp_fallback
-			if enc_fam >= 0 && comp_fam >= 0 {
-				e.phys_dev = pd
-				e.encode_family = u32(enc_fam)
-				e.compute_family = u32(comp_fam)
-				found = true
-				break
-			}
+			ef, cf, qok := find_queue_families(pd)
+			if !qok do continue
+			e.phys_dev = pd
+			e.encode_family = ef
+			e.compute_family = cf
+			found = true
+			break
 		}
 	}
 	if !found {
@@ -278,23 +291,7 @@ vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 	}
 
 	vk.GetPhysicalDeviceMemoryProperties(e.phys_dev, &e.mem_props)
-
-	// Check if physical device supports VK_KHR_global_priority so our queues truly yield to games across processes!
-	has_global_prio := false
-	ext_cnt: u32 = 0
-	if vk.EnumerateDeviceExtensionProperties(e.phys_dev, nil, &ext_cnt, nil) == .SUCCESS && ext_cnt > 0 {
-		ext_props := make([]vk.ExtensionProperties, ext_cnt)
-		defer delete(ext_props)
-		if vk.EnumerateDeviceExtensionProperties(e.phys_dev, nil, &ext_cnt, raw_data(ext_props)) == .SUCCESS {
-			for &ep in ext_props {
-				name := cstring(&ep.extensionName[0])
-				if name == "VK_KHR_global_priority" {
-					has_global_prio = true
-					break
-				}
-			}
-		}
-	}
+	has_global_prio := device_has_extension(e.phys_dev, "VK_KHR_global_priority")
 
 	low_prio := vk.DeviceQueueGlobalPriorityCreateInfoKHR {
 		sType          = .DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,

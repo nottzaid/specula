@@ -59,7 +59,9 @@ main :: proc() {
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
-		if a == "-h" || a == "--help" {
+		has_next := i + 1 < len(args)
+		switch a {
+		case "-h", "--help":
 			fmt.println("usage: specula [options] [out.mp4|dir/]")
 			fmt.println("  -o, --output <path>     output file or directory (default: specula_YYYYMMDD_HHMMSS.mp4)")
 			when ODIN_OS == .Windows {
@@ -75,41 +77,26 @@ main :: proc() {
 			}
 			fmt.println("  -h, --help              show this help")
 			return
-		} else if a == "-o" || a == "--output" {
-			if i + 1 < len(args) {
-				i += 1
-				raw_out = args[i]
-			}
-		} else if a == "-m" || a == "--monitor" {
-			if i + 1 < len(args) {
-				i += 1
-				cfg.output = args[i]
-			}
-		} else if a == "--qp" {
-			if i + 1 < len(args) {
-				i += 1
-				if v, ok := strconv.parse_int(args[i]); ok {
-					cfg.qp = i32(clamp(v, 1, 51))
-				}
-			}
-		} else if a == "--duration" {
-			if i + 1 < len(args) {
-				i += 1
-				if v, ok := strconv.parse_f64(args[i]); ok && v > 0 {
-					cfg.duration_sec = v
-				}
-			}
-		} else if a == "--fps" {
-			if i + 1 < len(args) {
-				i += 1
-				if v, ok := strconv.parse_int(args[i]); ok && v > 0 {
-					cfg.max_fps = u32(v)
-				}
-			}
-		} else if a == "--cursor" {
+		case "-o", "--output":
+			if has_next { i += 1; raw_out = args[i] }
+		case "-m", "--monitor":
+			if has_next { i += 1; cfg.output = args[i] }
+		case "--qp":
+			if !has_next do continue
+			i += 1
+			if v, ok := strconv.parse_int(args[i]); ok do cfg.qp = i32(clamp(v, 1, 51))
+		case "--duration":
+			if !has_next do continue
+			i += 1
+			if v, ok := strconv.parse_f64(args[i]); ok && v > 0 do cfg.duration_sec = v
+		case "--fps":
+			if !has_next do continue
+			i += 1
+			if v, ok := strconv.parse_int(args[i]); ok && v > 0 do cfg.max_fps = u32(v)
+		case "--cursor":
 			cfg.cursor = true
-		} else if len(a) > 0 && a[0] != '-' {
-			raw_out = a
+		case:
+			if len(a) > 0 && a[0] != '-' do raw_out = a
 		}
 	}
 
