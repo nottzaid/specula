@@ -12,26 +12,6 @@ import "../mp4"
 foreign import wlprotos {
 	"../wayland/libwlprotos.a",
 	"system:wayland-client",
-	"system:drm",
-}
-
-KMS_Info :: struct {
-	width:      u32,
-	height:     u32,
-	refresh_hz: u32,
-	drm_fmt:    u32,
-	modifier:   u64,
-}
-
-KMS_FB_Export :: struct {
-	fb_id:     u32,
-	width:     u32,
-	height:    u32,
-	drm_fmt:   u32,
-	modifier:  u64,
-	pitch:     u32,
-	offset:    u32,
-	dmabuf_fd: c.int,
 }
 
 WL_Cap_Info :: struct {
@@ -45,12 +25,6 @@ WL_Cap_Info :: struct {
 
 @(default_calling_convention = "c")
 foreign wlprotos {
-	kms_cap_open             :: proc(want_output: cstring, out_info: ^KMS_Info) -> rawptr ---
-	kms_cap_current_fb_id    :: proc(cap: rawptr) -> u32 ---
-	kms_cap_export_fb        :: proc(cap: rawptr, fb_id: u32, out: ^KMS_FB_Export) -> c.int ---
-	kms_cap_wait_vblank      :: proc(cap: rawptr) -> c.int ---
-	kms_cap_close            :: proc(cap: rawptr) ---
-
 	wl_cap_open              :: proc(output_name: cstring, paint_cursor: c.int, out_info: ^WL_Cap_Info) -> rawptr ---
 	wl_cap_attach_dmabuf     :: proc(cap: rawptr, fd: c.int, stride: u32, offset: u32, mod: u64) -> c.int ---
 	wl_cap_request_frame     :: proc(cap: rawptr) -> c.int ---
@@ -135,19 +109,17 @@ drm_fmt_to_vk :: proc(drm_fmt: u32) -> vk.Format {
 }
 
 @(private = "file")
-kms_resolve_slot :: proc(enc: ^Vk_Encoder, kms: rawptr, kinfo: ^KMS_Info, fb_id: u32, warned: ^bool) -> int {
+kms_resolve_slot :: proc(enc: ^Vk_Encoder, kms: ^KMS_Cap, fb_id: u32, warned: ^bool) -> int {
 	if slot := vk_enc_find_kms_slot(enc, fb_id); slot >= 0 {
 		return slot
 	}
-	exp: KMS_FB_Export
-	if kms_cap_export_fb(kms, fb_id, &exp) != 0 {
-		return -1
-	}
-	if exp.width != kinfo.width || exp.height != kinfo.height {
+	exp, ok := kms_cap_export_fb(kms, fb_id)
+	if !ok do return -1
+	if exp.width != kms.width || exp.height != kms.height {
 		close(exp.dmabuf_fd)
 		if !warned^ {
 			fmt.eprintfln("specula: KMS mode changed (%dx%d != %dx%d); waiting for %dx%d scanout",
-				exp.width, exp.height, kinfo.width, kinfo.height, kinfo.width, kinfo.height)
+				exp.width, exp.height, kms.width, kms.height, kms.width, kms.height)
 			warned^ = true
 		}
 		return -1
@@ -162,18 +134,18 @@ kms_resolve_slot :: proc(enc: ^Vk_Encoder, kms: rawptr, kinfo: ^KMS_Info, fb_id:
 }
 
 @(private = "file")
-run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c.int) -> bool {
+run_kms_capture_loop :: proc(cfg: ^Config, kms: ^KMS_Cap, sfd: c.int) -> bool {
 	enc: Vk_Encoder
 	enc.kms_mode = true
 	if !vk_enc_init_device(&enc) do return false
 	defer vk_enc_destroy(&enc)
 
 	w: mp4.Writer
-	if !mp4.open(&w, cfg.file, kinfo.width, kinfo.height) {
+	if !mp4.open(&w, cfg.file, kms.width, kms.height) {
 		fmt.eprintfln("specula: failed to open output '%s'", cfg.file)
 		return false
 	}
-	if !vk_enc_setup_pipeline(&enc, kinfo.width, kinfo.height, kinfo.refresh_hz, cfg.qp, cfg.idr_interval, &w) {
+	if !vk_enc_setup_pipeline(&enc, kms.width, kms.height, kms.refresh_hz, cfg.qp, cfg.idr_interval, &w) {
 		mp4.close(&w)
 		return false
 	}
@@ -182,7 +154,7 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c
 	if cfg.stats {
 		fmt.eprintfln(
 			"specula: [DRM/KMS direct scanout] %dx%d@%dHz -> %s | qp=%d | VkHeap0(VRAM)=%d B (%.3f MiB) | VkHeap1(SYS)=%d B",
-			kinfo.width, kinfo.height, kinfo.refresh_hz, cfg.file, cfg.qp,
+			kms.width, kms.height, kms.refresh_hz, cfg.file, cfg.qp,
 			vram_b, f64(vram_b) / 1048576.0, sys_b,
 		)
 	}
@@ -204,13 +176,13 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c
 		now := monotonic_ns()
 		if end_ns > 0 && now >= end_ns do break
 
-		defer if kms_cap_wait_vblank(kms) != 0 do time.sleep(2 * time.Millisecond)
+		defer if !kms_cap_wait_vblank(kms) do time.sleep(2 * time.Millisecond)
 
 		fb_id := kms_cap_current_fb_id(kms)
 		if fb_id == 0 || (fb_id == last_fb_id && enc.frame_idx > 0) do continue
 		if min_interval_ns > 0 && last_frame_ns > 0 && (now - last_frame_ns) < min_interval_ns do continue
 
-		slot := kms_resolve_slot(&enc, kms, kinfo, fb_id, &warned_res_mismatch)
+		slot := kms_resolve_slot(&enc, kms, fb_id, &warned_res_mismatch)
 		if slot < 0 do continue
 
 		if !vk_enc_encode_frame(&enc, now, &w, nil, nil, slot) {
@@ -288,16 +260,13 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 
 	// 0. Auto-try DRM/KMS direct scanout FIRST (zero compositor blit, zero capture VRAM!)
 	if !cfg.cursor {
-		out_c: cstring = len(cfg.output) > 0 ? strings.clone_to_cstring(cfg.output) : nil
-		defer if out_c != nil do delete(out_c)
-		kinfo: KMS_Info
-		kms := kms_cap_open(out_c, &kinfo)
-		if kms == nil && kinfo.drm_fmt == 0xFFFFFFFF {
+		kms, needs_cap, kms_ok := kms_cap_open(cfg.output)
+		if !kms_ok && needs_cap {
 			fmt.eprintln("specula: CAP_SYS_ADMIN not set (run `sudo setcap cap_sys_admin+ep $(which specula)` once for zero-copy DRM/KMS); falling back to Wayland capture.")
 		}
-		if kms != nil {
-			defer kms_cap_close(kms)
-			return run_kms_capture_loop(cfg, kms, &kinfo, sfd)
+		if kms_ok {
+			defer kms_cap_close(&kms)
+			return run_kms_capture_loop(cfg, &kms, sfd)
 		}
 	}
 

@@ -6,15 +6,13 @@ MINGW   ?= x86_64-w64-mingw32-gcc
 PREFIX  ?= $(HOME)/.local
 
 WL_SRCS := wayland/wl_cap.c \
-           wayland/kms_cap.c \
            wayland/ext-image-copy-capture-v1.c \
            wayland/ext-image-capture-source-v1.c \
            wayland/ext-foreign-toplevel-list-v1.c \
            wayland/linux-dmabuf-v1.c
 WL_OBJS := $(WL_SRCS:.c=.o)
 
-DRM_CFLAGS := $(shell pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/include/libdrm)
-CFLAGS     := -O2 -fPIC $(DRM_CFLAGS)
+CFLAGS     := -O2 -fPIC
 
 .PHONY: all linux win install clean
 
