@@ -1,0 +1,9 @@
+specula
+specula.exe
+*.mp4
+*.o
+*.obj
+*.a
+*.so
+shaders/*.spv
+out/

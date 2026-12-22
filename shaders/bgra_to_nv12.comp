@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : enable
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform texture2D src_tex;
+layout(binding = 1, r8)  uniform writeonly image2D dst_y;
+layout(binding = 2, rg8) uniform writeonly image2D dst_uv;
+
+layout(push_constant) uniform Push {
+    uvec2 size;
+} pc;
+
+// ITU-R BT.709 limited range (Y: 16..235, Cb/Cr: 16..240)
+float rgb_to_y(vec3 c) {
+    return dot(c, vec3(0.18258588, 0.61423059, 0.06200706)) + (16.0 / 255.0);
+}
+
+vec2 rgb_to_uv(vec3 c) {
+    float cb = dot(c, vec3(-0.10064373, -0.33857195,  0.43921569)) + (128.0 / 255.0);
+    float cr = dot(c, vec3( 0.43921569, -0.39894216, -0.04027352)) + (128.0 / 255.0);
+    return vec2(cb, cr);
+}
+
+void main() {
+    uvec2 uv_coord = gl_GlobalInvocationID.xy;
+    uvec2 base = uv_coord << 1u;
+    if (base.x >= pc.size.x || base.y >= pc.size.y) return;
+
+    ivec2 max_p = ivec2(pc.size) - ivec2(1);
+    ivec2 p00 = min(ivec2(base.x,      base.y),      max_p);
+    ivec2 p10 = min(ivec2(base.x + 1u, base.y),      max_p);
+    ivec2 p01 = min(ivec2(base.x,      base.y + 1u), max_p);
+    ivec2 p11 = min(ivec2(base.x + 1u, base.y + 1u), max_p);
+
+    // Burst-issue all 4 texelFetches back-to-back for GPU MLP
+    vec3 c00 = texelFetch(src_tex, p00, 0).rgb;
+    vec3 c10 = texelFetch(src_tex, p10, 0).rgb;
+    vec3 c01 = texelFetch(src_tex, p01, 0).rgb;
+    vec3 c11 = texelFetch(src_tex, p11, 0).rgb;
+
+    imageStore(dst_y, p00, vec4(rgb_to_y(c00), 0.0, 0.0, 1.0));
+    if (base.x + 1u < pc.size.x)
+        imageStore(dst_y, p10, vec4(rgb_to_y(c10), 0.0, 0.0, 1.0));
+    if (base.y + 1u < pc.size.y)
+        imageStore(dst_y, p01, vec4(rgb_to_y(c01), 0.0, 0.0, 1.0));
+    if (base.x + 1u < pc.size.x && base.y + 1u < pc.size.y)
+        imageStore(dst_y, p11, vec4(rgb_to_y(c11), 0.0, 0.0, 1.0));
+
+    vec3 avg = 0.25 * (c00 + c10 + c01 + c11);
+    imageStore(dst_uv, ivec2(uv_coord), vec4(rgb_to_uv(avg), 0.0, 1.0));
+}
