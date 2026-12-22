@@ -157,46 +157,26 @@ Vk_Encoder :: struct {
 
 @(private = "file")
 find_mem_type :: proc(mp: ^vk.PhysicalDeviceMemoryProperties, bits: u32, prefer_dev_local: bool, require_host_vis := false, prefer_cached := false) -> (u32, bool) {
-	if require_host_vis {
-		if prefer_cached {
-			for i in 0..<mp.memoryTypeCount {
-				if (bits & (1 << i)) == 0 do continue
-				f := mp.memoryTypes[i].propertyFlags
-				if .HOST_VISIBLE in f && .HOST_COHERENT in f && .HOST_CACHED in f && .DEVICE_LOCAL not_in f {
-					return i, true
-				}
-			}
-		}
-		for i in 0..<mp.memoryTypeCount {
-			if (bits & (1 << i)) == 0 do continue
-			f := mp.memoryTypes[i].propertyFlags
-			if .HOST_VISIBLE in f && .HOST_COHERENT in f && .DEVICE_LOCAL not_in f {
-				return i, true
-			}
-		}
-		for i in 0..<mp.memoryTypeCount {
-			if (bits & (1 << i)) == 0 do continue
-			f := mp.memoryTypes[i].propertyFlags
-			if .HOST_VISIBLE in f && .HOST_COHERENT in f {
-				return i, true
-			}
-		}
-		return 0, false
-	}
-
-	// Pass 1: exact preference (sysmem if !prefer_dev_local, VRAM if prefer_dev_local)
+	best_idx: u32 = 0
+	best_score := 0
 	for i in 0..<mp.memoryTypeCount {
 		if (bits & (1 << i)) == 0 do continue
-		is_dev := .DEVICE_LOCAL in mp.memoryTypes[i].propertyFlags
-		if prefer_dev_local == is_dev {
-			return i, true
+		f := mp.memoryTypes[i].propertyFlags
+		if require_host_vis && (.HOST_VISIBLE not_in f || .HOST_COHERENT not_in f) do continue
+
+		score := 1
+		if require_host_vis {
+			if .DEVICE_LOCAL not_in f do score += 1
+			if prefer_cached && .DEVICE_LOCAL not_in f && .HOST_CACHED in f do score += 2
+		} else if prefer_dev_local == (.DEVICE_LOCAL in f) {
+			score = 2
+		}
+		if score > best_score {
+			best_score = score
+			best_idx = i
 		}
 	}
-	// Pass 2: fallback to any valid bit
-	for i in 0..<mp.memoryTypeCount {
-		if (bits & (1 << i)) != 0 do return i, true
-	}
-	return 0, false
+	return best_idx, best_score > 0
 }
 
 @(private = "file")
@@ -384,14 +364,12 @@ when ODIN_OS == .Linux {
 		ncommon: u32 = 0
 		for am in advertised_mods {
 			if am == 0x00ffffffffffffff do continue
+			if ncommon >= 32 do break
 			for vm in vk_mods {
-				if vm.drmFormatModifier == am && .SAMPLED_IMAGE in vm.drmFormatModifierTilingFeatures {
-					if ncommon < 32 {
-						common[ncommon] = am
-						ncommon += 1
-					}
-					break
-				}
+				if vm.drmFormatModifier != am || .SAMPLED_IMAGE not_in vm.drmFormatModifierTilingFeatures do continue
+				common[ncommon] = am
+				ncommon += 1
+				break
 			}
 		}
 		if ncommon == 0 {
@@ -1251,19 +1229,19 @@ vk_enc_harvester_proc :: proc(t: ^thread.Thread) {
 		if r := vk.WaitForFences(e.dev, 1, &rs.enc_fence, true, 5_000_000_000); r != .SUCCESS {
 			fmt.eprintfln("specula: WaitForFences failed: %v", r)
 			ok = false
-		} else {
-			res: [3]u32
+		}
+		res: [3]u32
+		if ok {
 			qr := vk.GetQueryPoolResults(e.dev, rs.query_pool, 0, 1, size_of(res), &res[0], size_of(res), {.WAIT, .WITH_STATUS_KHR})
 			if qr != .SUCCESS || res[2] <= 0 || res[1] == 0 {
 				fmt.eprintfln("specula: encode query failed: qr=%v off=%d bytes=%d status=%d", qr, res[0], res[1], res[2])
 				ok = false
-			} else if e.mp4_out != nil {
-				base := u64(rs.bs_offset) + u64(res[0])
-				bs := e.bs_mapped[base : base + u64(res[1])]
-				if !mp4.write_frame_annexb(e.mp4_out, bs, pts_ns, is_idr) {
-					ok = false
-				}
 			}
+		}
+		if ok && e.mp4_out != nil {
+			base := u64(rs.bs_offset) + u64(res[0])
+			bs := e.bs_mapped[base : base + u64(res[1])]
+			ok = mp4.write_frame_annexb(e.mp4_out, bs, pts_ns, is_idr)
 		}
 
 		sync.mutex_lock(&e.harv_mu)
