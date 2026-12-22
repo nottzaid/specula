@@ -1,32 +1,34 @@
 #+build windows
 package specula
 
-import "core:c"
 import "core:fmt"
+import "core:mem"
 import "core:strconv"
 import "core:sync"
 import win32 "core:sys/windows"
+import "vendor:directx/d3d11"
+import "vendor:directx/dxgi"
 import "../mp4"
 
-foreign import dxgi_shim {
-	"../win/libdxgicap.a",
-}
-
-DXGI_Info :: struct {
+@(private = "file")
+DXGI_Cap :: struct {
+	factory:        ^dxgi.IFactory1,
+	adapter:        ^dxgi.IAdapter1,
+	output:         ^dxgi.IOutput,
+	output1:        ^dxgi.IOutput1,
+	dev:            ^d3d11.IDevice,
+	ctx:            ^d3d11.IDeviceContext,
+	dupl:           ^dxgi.IOutputDuplication,
+	shared_tex:     [ENC_RING]^d3d11.ITexture2D,
+	copy_ev:        [ENC_RING]^d3d11.IQuery,
+	shared_handles: [ENC_RING]rawptr,
+	luid:           [8]u8,
+	has_luid:       bool,
+	is_nt_handle:   bool,
 	width:          u32,
 	height:         u32,
 	refresh_hz:     u32,
-	luid:           [8]u8,
-	has_luid:       c.int,
-	is_nt_handle:   c.int,
-	shared_handles: [ENC_RING]rawptr,
-}
-
-@(default_calling_convention = "c")
-foreign dxgi_shim {
-	dxgi_cap_open         :: proc(mon_idx: c.int, out_info: ^DXGI_Info) -> rawptr ---
-	dxgi_cap_acquire_into :: proc(cap: rawptr, slot: c.int, allow_initial: c.int, timeout_ms: u32) -> c.int ---
-	dxgi_cap_close        :: proc(cap: rawptr) ---
+	co_inited:      bool,
 }
 
 @(private = "file")
@@ -87,50 +89,277 @@ monotonic_ns :: proc() -> i64 {
 	return sec * 1_000_000_000 + (rem * 1_000_000_000) / g_qpc_freq
 }
 
+@(private = "file")
+dxgi_close_handles :: proc(c: ^DXGI_Cap) {
+	if !c.is_nt_handle do return
+	for i in 0 ..< ENC_RING {
+		if c.shared_handles[i] != nil {
+			win32.CloseHandle(win32.HANDLE(c.shared_handles[i]))
+			c.shared_handles[i] = nil
+		}
+	}
+}
+
+@(private = "file")
+dxgi_cap_close :: proc(c: ^DXGI_Cap) {
+	dxgi_close_handles(c)
+	for i in 0 ..< ENC_RING {
+		if c.copy_ev[i] != nil do c.copy_ev[i]->Release()
+		if c.shared_tex[i] != nil do c.shared_tex[i]->Release()
+	}
+	if c.dupl != nil do c.dupl->Release()
+	if c.output1 != nil do c.output1->Release()
+	if c.output != nil do c.output->Release()
+	if c.ctx != nil do c.ctx->Release()
+	if c.dev != nil do c.dev->Release()
+	if c.adapter != nil do c.adapter->Release()
+	if c.factory != nil do c.factory->Release()
+	if c.co_inited do win32.CoUninitialize()
+}
+
+@(private = "file")
+dxgi_cap_open :: proc(c: ^DXGI_Cap, mon_idx: int) -> bool {
+	if win32.SUCCEEDED(win32.CoInitializeEx(nil, .MULTITHREADED)) {
+		c.co_inited = true
+	}
+
+	if win32.FAILED(dxgi.CreateDXGIFactory1(dxgi.IFactory1_UUID, (^rawptr)(&c.factory))) {
+		fmt.eprintln("specula: CreateDXGIFactory1 failed")
+		dxgi_cap_close(c)
+		return false
+	}
+
+	seen := 0
+	for ai := u32(0); c.output == nil; ai += 1 {
+		ad: ^dxgi.IAdapter1
+		if c.factory->EnumAdapters1(ai, &ad) == dxgi.ERROR_NOT_FOUND do break
+		for oi := u32(0); ; oi += 1 {
+			out: ^dxgi.IOutput
+			if ad->EnumOutputs(oi, &out) == dxgi.ERROR_NOT_FOUND do break
+			if seen == mon_idx {
+				c.adapter = ad
+				c.output = out
+				c.adapter->AddRef()
+				break
+			}
+			out->Release()
+			seen += 1
+		}
+		ad->Release()
+	}
+	if c.output == nil {
+		fmt.eprintfln("specula: monitor %d not found (total=%d)", mon_idx, seen)
+		dxgi_cap_close(c)
+		return false
+	}
+
+	adesc: dxgi.ADAPTER_DESC1
+	if win32.SUCCEEDED(c.adapter->GetDesc1(&adesc)) {
+		mem.copy(&c.luid[0], &adesc.AdapterLuid, 8)
+		c.has_luid = true
+	}
+
+	odesc: dxgi.OUTPUT_DESC
+	c.output->GetDesc(&odesc)
+	c.width = u32(odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left)
+	c.height = u32(odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top)
+	dm: win32.DEVMODEW
+	dm.dmSize = size_of(win32.DEVMODEW)
+	if win32.EnumDisplaySettingsW(cstring16(&odesc.DeviceName[0]), win32.ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 0 {
+		c.refresh_hz = u32(dm.dmDisplayFrequency)
+	} else {
+		c.refresh_hz = 60
+	}
+
+	fl: d3d11.FEATURE_LEVEL
+	hr := d3d11.CreateDevice(
+		c.adapter,
+		.UNKNOWN,
+		nil,
+		{.BGRA_SUPPORT},
+		nil,
+		0,
+		d3d11.SDK_VERSION,
+		&c.dev,
+		&fl,
+		&c.ctx,
+	)
+	if win32.FAILED(hr) {
+		fmt.eprintfln("specula: D3D11CreateDevice failed: 0x%08x", u32(hr))
+		dxgi_cap_close(c)
+		return false
+	}
+
+	// Lowest WDDM GPU scheduling priority (-7) so DXGI copy always yields to games!
+	dxgi_dev: ^dxgi.IDevice
+	if win32.SUCCEEDED(c.dev->QueryInterface(dxgi.IDevice_UUID, (^rawptr)(&dxgi_dev))) {
+		dxgi_dev->SetGPUThreadPriority(-7)
+		dxgi_dev->Release()
+	}
+
+	if win32.FAILED(c.output->QueryInterface(dxgi.IOutput1_UUID, (^rawptr)(&c.output1))) {
+		fmt.eprintln("specula: IDXGIOutput1 QI failed")
+		dxgi_cap_close(c)
+		return false
+	}
+
+	hr = c.output1->DuplicateOutput(c.dev, &c.dupl)
+	if win32.FAILED(hr) {
+		fmt.eprintfln("specula: DuplicateOutput failed: 0x%08x (requires active desktop session)", u32(hr))
+		dxgi_cap_close(c)
+		return false
+	}
+
+	// Allocate ENC_RING shared VRAM textures for zero-copy Vulkan import (prefer NT handle, fallback KMT)
+	td := d3d11.TEXTURE2D_DESC {
+		Width      = c.width,
+		Height     = c.height,
+		MipLevels  = 1,
+		ArraySize  = 1,
+		Format     = .B8G8R8A8_UNORM,
+		SampleDesc = {Count = 1},
+		Usage      = .DEFAULT,
+		BindFlags  = {.SHADER_RESOURCE},
+	}
+
+	try_nt := true
+	for i in 0 ..< ENC_RING {
+		td.MiscFlags = try_nt ? {.SHARED_NTHANDLE} : {.SHARED}
+		hr = c.dev->CreateTexture2D(&td, nil, &c.shared_tex[i])
+		if win32.FAILED(hr) && try_nt && i == 0 {
+			try_nt = false
+			td.MiscFlags = {.SHARED}
+			hr = c.dev->CreateTexture2D(&td, nil, &c.shared_tex[i])
+		}
+		if win32.FAILED(hr) {
+			fmt.eprintfln("specula: CreateTexture2D(shared[%d]) failed: 0x%08x", i, u32(hr))
+			dxgi_cap_close(c)
+			return false
+		}
+
+		h: win32.HANDLE
+		if try_nt {
+			r1: ^dxgi.IResource1
+			if win32.FAILED(c.shared_tex[i]->QueryInterface(dxgi.IResource1_UUID, (^rawptr)(&r1))) {
+				dxgi_cap_close(c)
+				return false
+			}
+			hr = r1->CreateSharedHandle(nil, {.READ}, nil, &h)
+			r1->Release()
+		} else {
+			r0: ^dxgi.IResource
+			if win32.FAILED(c.shared_tex[i]->QueryInterface(dxgi.IResource_UUID, (^rawptr)(&r0))) {
+				dxgi_cap_close(c)
+				return false
+			}
+			hr = r0->GetSharedHandle(&h)
+			r0->Release()
+		}
+		if win32.FAILED(hr) || h == nil {
+			fmt.eprintfln("specula: shared handle export[%d] failed: 0x%08x", i, u32(hr))
+			dxgi_cap_close(c)
+			return false
+		}
+		c.shared_handles[i] = rawptr(h)
+		c.is_nt_handle = try_nt
+
+		qd := d3d11.QUERY_DESC{Query = .EVENT}
+		if win32.FAILED(c.dev->CreateQuery(&qd, &c.copy_ev[i])) {
+			dxgi_cap_close(c)
+			return false
+		}
+	}
+	return true
+}
+
+// Acquire next DXGI frame and copy it GPU-to-GPU into shared_tex[slot].
+// Returns: 1=captured new frame, 0=timeout/cursor-only (no pixel change), -1=fatal error.
+@(private = "file")
+dxgi_cap_acquire_into :: proc(c: ^DXGI_Cap, slot: int, allow_initial: bool, timeout_ms: u32) -> int {
+	fi: dxgi.OUTDUPL_FRAME_INFO
+	res: ^dxgi.IResource
+
+	hr := c.dupl->AcquireNextFrame(timeout_ms, &fi, &res)
+	if hr == dxgi.ERROR_WAIT_TIMEOUT do return 0
+	if hr == dxgi.ERROR_ACCESS_LOST {
+		// Auto-recover across fullscreen transitions, Alt-Tab, UAC
+		c.dupl->Release()
+		c.dupl = nil
+		for _ in 0 ..< 40 {
+			win32.Sleep(25)
+			if win32.SUCCEEDED(c.output1->DuplicateOutput(c.dev, &c.dupl)) do return 0
+		}
+		return -1
+	}
+	if win32.FAILED(hr) do return -1
+
+	// Skip pure cursor-only wakeups when no framebuffer pixels changed (0% GPU/NVENC on idle!)
+	if fi.LastPresentTime == 0 && !allow_initial {
+		if res != nil do res->Release()
+		c.dupl->ReleaseFrame()
+		return 0
+	}
+
+	ok := false
+	frame_tex: ^d3d11.ITexture2D
+	if res != nil && win32.SUCCEEDED(res->QueryInterface(d3d11.ITexture2D_UUID, (^rawptr)(&frame_tex))) {
+		fd: d3d11.TEXTURE2D_DESC
+		frame_tex->GetDesc(&fd)
+		if fd.Width == c.width && fd.Height == c.height {
+			c.ctx->CopyResource(c.shared_tex[slot], frame_tex)
+			c.ctx->End(c.copy_ev[slot])
+			c.ctx->Flush()
+			ok = true
+		}
+		frame_tex->Release()
+	}
+	if res != nil do res->Release()
+
+	// Release DXGI Desktop Duplication surface immediately so DWM/games are never held back!
+	c.dupl->ReleaseFrame()
+	if !ok do return 0
+
+	// Wait (~30-60us) for the VRAM-to-VRAM CopyResource DMA to complete before Vulkan compute reads it
+	done: win32.BOOL
+	for c.ctx->GetData(c.copy_ev[slot], &done, size_of(done), {}) == win32.S_FALSE {
+		win32.SwitchToThread()
+	}
+	return 1
+}
+
 run_capture_loop :: proc(cfg: ^Config) -> bool {
 	lower_process_priority()
 	win32.SetConsoleCtrlHandler(ctrl_handler, true)
 
-	mon_idx: c.int = 0
+	mon_idx := 0
 	if len(cfg.output) > 0 {
 		if v, ok := strconv.parse_int(cfg.output); ok && v >= 0 {
-			mon_idx = c.int(v)
+			mon_idx = v
 		}
 	}
 
-	dinfo: DXGI_Info
-	cap := dxgi_cap_open(mon_idx, &dinfo)
-	if cap == nil do return false
-	defer dxgi_cap_close(cap)
+	cap: DXGI_Cap
+	if !dxgi_cap_open(&cap, mon_idx) do return false
+	defer dxgi_cap_close(&cap)
 
 	// Init Vulkan Video on the exact same GPU LUID that owns the monitor
 	enc: Vk_Encoder
-	luid_ptr: ^[8]u8 = dinfo.has_luid != 0 ? &dinfo.luid : nil
-	if !vk_enc_init_device(&enc, luid_ptr) {
-		if dinfo.is_nt_handle != 0 {
-			for h in dinfo.shared_handles do if h != nil do win32.CloseHandle(win32.HANDLE(h))
-		}
-		return false
-	}
+	luid_ptr: ^[8]u8 = cap.has_luid ? &cap.luid : nil
+	if !vk_enc_init_device(&enc, luid_ptr) do return false
 	defer vk_enc_destroy(&enc)
 
-	if !vk_enc_import_win32_slots(&enc, dinfo.width, dinfo.height, dinfo.shared_handles, dinfo.is_nt_handle != 0) {
-		if dinfo.is_nt_handle != 0 {
-			for h in dinfo.shared_handles do if h != nil do win32.CloseHandle(win32.HANDLE(h))
-		}
+	if !vk_enc_import_win32_slots(&enc, cap.width, cap.height, cap.shared_handles, cap.is_nt_handle) {
 		return false
 	}
 	// Vulkan does not take ownership of Win32 NT handles on vkAllocateMemory -> close exported copies now
-	if dinfo.is_nt_handle != 0 {
-		for h in dinfo.shared_handles do if h != nil do win32.CloseHandle(win32.HANDLE(h))
-	}
+	dxgi_close_handles(&cap)
 
 	w: mp4.Writer
-	if !mp4.open(&w, cfg.file, dinfo.width, dinfo.height) {
+	if !mp4.open(&w, cfg.file, cap.width, cap.height) {
 		fmt.eprintfln("specula: failed to open output '%s'", cfg.file)
 		return false
 	}
-	if !vk_enc_setup_pipeline(&enc, dinfo.width, dinfo.height, dinfo.refresh_hz, cfg.qp, cfg.idr_interval, &w) {
+	if !vk_enc_setup_pipeline(&enc, cap.width, cap.height, cap.refresh_hz, cfg.qp, cfg.idr_interval, &w) {
 		mp4.close(&w)
 		return false
 	}
@@ -139,7 +368,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 	if cfg.stats {
 		fmt.eprintfln(
 			"specula: [DXGI + Vulkan Video] %dx%d@%dHz -> %s | qp=%d | VkHeap0(VRAM)=%d B (%.3f MiB) | VkHeap1(SYS)=%d B",
-			dinfo.width, dinfo.height, dinfo.refresh_hz, cfg.file, cfg.qp,
+			cap.width, cap.height, cap.refresh_hz, cfg.file, cfg.qp,
 			vram_b, f64(vram_b) / 1048576.0, sys_b,
 		)
 	}
@@ -157,7 +386,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 		ri, ready_ok := vk_enc_wait_next_slot(&enc)
 		if !ready_ok do break
 
-		st := dxgi_cap_acquire_into(cap, c.int(ri), enc.frame_idx == 0 ? 1 : 0, 100)
+		st := dxgi_cap_acquire_into(&cap, int(ri), enc.frame_idx == 0, 100)
 		if st == 0 do continue
 		if st < 0 {
 			fmt.eprintln("specula: DXGI capture error")

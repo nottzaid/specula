@@ -3,7 +3,6 @@ AR      ?= ar
 ODIN    ?= odin
 GLSLC   ?= glslc
 MINGW   ?= x86_64-w64-mingw32-gcc
-MINGWAR ?= x86_64-w64-mingw32-ar
 PREFIX  ?= $(HOME)/.local
 
 WL_SRCS := wayland/wl_cap.c \
@@ -37,21 +36,15 @@ specula: shaders/bgra_to_nv12.spv wayland/libwlprotos.a $(wildcard src/*.odin) m
 
 win: specula.exe
 
-win/dxgi_cap.o: win/dxgi_cap.c
-	$(MINGW) -O2 -c $< -o $@
-
-win/libdxgicap.a: win/dxgi_cap.o
-	$(MINGWAR) rcs $@ $^
-
-specula.exe: shaders/bgra_to_nv12.spv win/libdxgicap.a $(wildcard src/*.odin) mp4/mp4.odin
-	$(ODIN) build src -target:windows_amd64 -build-mode:obj -use-single-module -o:speed -out:win/specula_odin.obj
-	$(MINGW) -municode win/specula_odin.obj win/libdxgicap.a -o $@ \
+specula.exe: shaders/bgra_to_nv12.spv $(wildcard src/*.odin) mp4/mp4.odin
+	$(ODIN) build src -target:windows_amd64 -build-mode:obj -use-single-module -o:speed -out:specula_win.obj
+	$(MINGW) -municode specula_win.obj -o $@ \
 		-Wl,--defsym=__chkstk=___chkstk_ms \
 		-ld3d11 -ldxgi -lole32 -luuid -lkernel32 -ladvapi32 -lshell32 -luser32 -lbcrypt -lws2_32 -lsynchronization -lntdll
+	rm -f specula_win.obj
 
 install: specula
 	install -Dm755 specula $(PREFIX)/bin/specula
 
 clean:
-	rm -f specula specula.exe $(WL_OBJS) wayland/libwlprotos.a \
-	      win/dxgi_cap.o win/libdxgicap.a win/specula_odin.obj shaders/bgra_to_nv12.spv
+	rm -f specula specula.exe specula_win.obj $(WL_OBJS) wayland/libwlprotos.a shaders/bgra_to_nv12.spv
