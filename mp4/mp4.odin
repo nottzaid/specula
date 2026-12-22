@@ -248,27 +248,20 @@ write_frame_annexb :: proc(w: ^Writer, annexb: []u8, pts_ns: i64, is_idr: bool) 
 	sync.mutex_lock(&w.q_mu)
 	for !w.q_failed {
 		if w.q_count == 0 {
-			w.r_off = 0
-			w.w_off = 0
+			w.r_off, w.w_off, off = 0, 0, 0
+			break
+		}
+		if w.q_count < MP4_QUEUE_CAP && w.w_off > w.r_off && MP4_RING_CAP - w.w_off >= n {
+			off = w.w_off
+			break
+		}
+		if w.q_count < MP4_QUEUE_CAP && w.w_off > w.r_off && w.r_off > n {
 			off = 0
 			break
 		}
-		if w.q_count < MP4_QUEUE_CAP {
-			if w.w_off > w.r_off {
-				if MP4_RING_CAP - w.w_off >= n {
-					off = w.w_off
-					break
-				}
-				if w.r_off > n {
-					off = 0
-					break
-				}
-			} else {
-				if w.r_off - w.w_off > n {
-					off = w.w_off
-					break
-				}
-			}
+		if w.q_count < MP4_QUEUE_CAP && w.w_off <= w.r_off && w.r_off - w.w_off > n {
+			off = w.w_off
+			break
 		}
 		sync.cond_wait(&w.q_not_full, &w.q_mu)
 	}
@@ -363,171 +356,139 @@ write_init_segment :: proc(w: ^Writer) -> bool {
 
 	// ftyp: isom / iso6 / avc1 / mp41
 	ftyp := box_begin(b, "ftyp")
-	tag4(b, "isom")
-	be32(b, 0x00000200)
-	tag4(b, "isom")
-	tag4(b, "iso6")
-	tag4(b, "avc1")
-	tag4(b, "mp41")
+	tag4(b, "isom"); be32(b, 0x00000200)
+	tag4(b, "isom"); tag4(b, "iso6"); tag4(b, "avc1"); tag4(b, "mp41")
 	box_end(b, ftyp)
 
 	// moov (fragmented init segment: empty sample tables + mvex/trex)
 	moov := box_begin(b, "moov")
-	{
-		mvhd := box_begin(b, "mvhd")
-		append(b, 1, 0, 0, 0)
-		be64(b, 0)
-		be64(b, 0)
-		be32(b, w.timescale)
-		be64(b, 0) // duration unknown (fragmented)
-		be32(b, 0x00010000)
-		be16(b, 0x0100)
-		be16(b, 0)
-		be32(b, 0); be32(b, 0)
-		be32(b, 0x00010000); be32(b, 0); be32(b, 0)
-		be32(b, 0); be32(b, 0x00010000); be32(b, 0)
-		be32(b, 0); be32(b, 0); be32(b, 0x40000000)
-		for _ in 0..<6 do be32(b, 0)
-		be32(b, 2) // next_track_ID
-		box_end(b, mvhd)
 
-		trak := box_begin(b, "trak")
-		{
-			tkhd := box_begin(b, "tkhd")
-			append(b, 1, 0, 0, 3)
-			be64(b, 0); be64(b, 0)
-			be32(b, 1) // track_ID
-			be32(b, 0)
-			be64(b, 0)
-			be32(b, 0); be32(b, 0)
-			be16(b, 0); be16(b, 0); be16(b, 0); be16(b, 0)
-			be32(b, 0x00010000); be32(b, 0); be32(b, 0)
-			be32(b, 0); be32(b, 0x00010000); be32(b, 0)
-			be32(b, 0); be32(b, 0); be32(b, 0x40000000)
-			be32(b, w.width << 16)
-			be32(b, w.height << 16)
-			box_end(b, tkhd)
+	mvhd := box_begin(b, "mvhd")
+	append(b, 1, 0, 0, 0)
+	be64(b, 0); be64(b, 0)
+	be32(b, w.timescale)
+	be64(b, 0) // duration unknown (fragmented)
+	be32(b, 0x00010000)
+	be16(b, 0x0100); be16(b, 0)
+	be32(b, 0); be32(b, 0)
+	be32(b, 0x00010000); be32(b, 0); be32(b, 0)
+	be32(b, 0); be32(b, 0x00010000); be32(b, 0)
+	be32(b, 0); be32(b, 0); be32(b, 0x40000000)
+	for _ in 0..<6 do be32(b, 0)
+	be32(b, 2) // next_track_ID
+	box_end(b, mvhd)
 
-			mdia := box_begin(b, "mdia")
-			{
-				mdhd := box_begin(b, "mdhd")
-				append(b, 1, 0, 0, 0)
-				be64(b, 0); be64(b, 0)
-				be32(b, w.timescale)
-				be64(b, 0)
-				be16(b, 0x55c4)
-				be16(b, 0)
-				box_end(b, mdhd)
+	trak := box_begin(b, "trak")
 
-				hdlr := box_begin(b, "hdlr")
-				be32(b, 0)
-				be32(b, 0)
-				tag4(b, "vide")
-				be32(b, 0); be32(b, 0); be32(b, 0)
-				for ch in "specula\x00" do append(b, u8(ch))
-				box_end(b, hdlr)
+	tkhd := box_begin(b, "tkhd")
+	append(b, 1, 0, 0, 3)
+	be64(b, 0); be64(b, 0)
+	be32(b, 1); be32(b, 0) // track_ID=1
+	be64(b, 0)
+	be32(b, 0); be32(b, 0)
+	be16(b, 0); be16(b, 0); be16(b, 0); be16(b, 0)
+	be32(b, 0x00010000); be32(b, 0); be32(b, 0)
+	be32(b, 0); be32(b, 0x00010000); be32(b, 0)
+	be32(b, 0); be32(b, 0); be32(b, 0x40000000)
+	be32(b, w.width << 16)
+	be32(b, w.height << 16)
+	box_end(b, tkhd)
 
-				minf := box_begin(b, "minf")
-				{
-					vmhd := box_begin(b, "vmhd")
-					append(b, 0, 0, 0, 1)
-					be16(b, 0); be16(b, 0); be16(b, 0); be16(b, 0)
-					box_end(b, vmhd)
+	mdia := box_begin(b, "mdia")
 
-					dinf := box_begin(b, "dinf")
-					{
-						dref := box_begin(b, "dref")
-						be32(b, 0)
-						be32(b, 1)
-						url := box_begin(b, "url ")
-						append(b, 0, 0, 0, 1)
-						box_end(b, url)
-						box_end(b, dref)
-					}
-					box_end(b, dinf)
+	mdhd := box_begin(b, "mdhd")
+	append(b, 1, 0, 0, 0)
+	be64(b, 0); be64(b, 0)
+	be32(b, w.timescale)
+	be64(b, 0)
+	be16(b, 0x55c4); be16(b, 0)
+	box_end(b, mdhd)
 
-					stbl := box_begin(b, "stbl")
-					{
-						stsd := box_begin(b, "stsd")
-						be32(b, 0)
-						be32(b, 1)
-						{
-							avc1 := box_begin(b, "avc1")
-							for _ in 0..<6 do append(b, 0)
-							be16(b, 1)
-							be16(b, 0); be16(b, 0)
-							be32(b, 0); be32(b, 0); be32(b, 0)
-							be16(b, u16(w.width))
-							be16(b, u16(w.height))
-							be32(b, 0x00480000)
-							be32(b, 0x00480000)
-							be32(b, 0)
-							be16(b, 1)
-							for _ in 0..<32 do append(b, 0)
-							be16(b, 0x0018)
-							be16(b, 0xffff)
+	hdlr := box_begin(b, "hdlr")
+	be32(b, 0); be32(b, 0)
+	tag4(b, "vide")
+	be32(b, 0); be32(b, 0); be32(b, 0)
+	for ch in "specula\x00" do append(b, u8(ch))
+	box_end(b, hdlr)
 
-							avcc := box_begin(b, "avcC")
-							append(b, 1)
-							append(b, len(w.sps) > 1 ? w.sps[1] : 100)
-							append(b, len(w.sps) > 2 ? w.sps[2] : 0)
-							append(b, len(w.sps) > 3 ? w.sps[3] : 42)
-							append(b, 0xff)
-							append(b, 0xe1)
-							be16(b, u16(len(w.sps)))
-							append(b, ..w.sps[:])
-							append(b, 1)
-							be16(b, u16(len(w.pps)))
-							append(b, ..w.pps[:])
-							prof := len(w.sps) > 1 ? w.sps[1] : 100
-							if prof == 100 || prof == 110 || prof == 122 || prof == 144 {
-								append(b, 0xfd)
-								append(b, 0xf8)
-								append(b, 0xf8)
-								append(b, 0x00)
-							}
-							box_end(b, avcc)
+	minf := box_begin(b, "minf")
 
-							colr := box_begin(b, "colr")
-							tag4(b, "nclx")
-							be16(b, 1) // BT.709 primaries
-							be16(b, 1) // BT.709 transfer
-							be16(b, 1) // BT.709 matrix
-							append(b, 0) // limited range
-							box_end(b, colr)
+	vmhd := box_begin(b, "vmhd")
+	append(b, 0, 0, 0, 1)
+	be16(b, 0); be16(b, 0); be16(b, 0); be16(b, 0)
+	box_end(b, vmhd)
 
-							box_end(b, avc1)
-						}
-						box_end(b, stsd)
+	dinf := box_begin(b, "dinf")
+	dref := box_begin(b, "dref")
+	be32(b, 0); be32(b, 1)
+	url := box_begin(b, "url "); append(b, 0, 0, 0, 1); box_end(b, url)
+	box_end(b, dref)
+	box_end(b, dinf)
 
-						// Empty required stbl boxes for fMP4
-						stts := box_begin(b, "stts"); be32(b, 0); be32(b, 0); box_end(b, stts)
-						stsc := box_begin(b, "stsc"); be32(b, 0); be32(b, 0); box_end(b, stsc)
-						stsz := box_begin(b, "stsz"); be32(b, 0); be32(b, 0); be32(b, 0); box_end(b, stsz)
-						stco := box_begin(b, "stco"); be32(b, 0); be32(b, 0); box_end(b, stco)
-					}
-					box_end(b, stbl)
-				}
-				box_end(b, minf)
-			}
-			box_end(b, mdia)
-		}
-		box_end(b, trak)
+	stbl := box_begin(b, "stbl")
+	stsd := box_begin(b, "stsd")
+	be32(b, 0); be32(b, 1)
 
-		// mvex / trex (required for fragmented MP4)
-		mvex := box_begin(b, "mvex")
-		{
-			trex := box_begin(b, "trex")
-			be32(b, 0)          // version=0, flags=0
-			be32(b, 1)          // track_ID=1
-			be32(b, 1)          // default_sample_description_index=1
-			be32(b, 1500)       // default_sample_duration (60fps)
-			be32(b, 0)          // default_sample_size
-			be32(b, 0x01010000) // default_sample_flags (non-sync P-frame)
-			box_end(b, trex)
-		}
-		box_end(b, mvex)
+	avc1 := box_begin(b, "avc1")
+	for _ in 0..<6 do append(b, 0)
+	be16(b, 1)
+	be16(b, 0); be16(b, 0)
+	be32(b, 0); be32(b, 0); be32(b, 0)
+	be16(b, u16(w.width))
+	be16(b, u16(w.height))
+	be32(b, 0x00480000); be32(b, 0x00480000)
+	be32(b, 0); be16(b, 1)
+	for _ in 0..<32 do append(b, 0)
+	be16(b, 0x0018); be16(b, 0xffff)
+
+	avcc := box_begin(b, "avcC")
+	append(b, 1)
+	append(b, len(w.sps) > 1 ? w.sps[1] : 100)
+	append(b, len(w.sps) > 2 ? w.sps[2] : 0)
+	append(b, len(w.sps) > 3 ? w.sps[3] : 42)
+	append(b, 0xff, 0xe1)
+	be16(b, u16(len(w.sps)))
+	append(b, ..w.sps[:])
+	append(b, 1)
+	be16(b, u16(len(w.pps)))
+	append(b, ..w.pps[:])
+	prof := len(w.sps) > 1 ? w.sps[1] : 100
+	if prof == 100 || prof == 110 || prof == 122 || prof == 144 {
+		append(b, 0xfd, 0xf8, 0xf8, 0x00)
 	}
+	box_end(b, avcc)
+
+	colr := box_begin(b, "colr")
+	tag4(b, "nclx")
+	be16(b, 1); be16(b, 1); be16(b, 1) // BT.709 primaries, transfer, matrix
+	append(b, 0)                       // limited range
+	box_end(b, colr)
+
+	box_end(b, avc1)
+	box_end(b, stsd)
+
+	// Empty required stbl boxes for fMP4
+	stts := box_begin(b, "stts"); be32(b, 0); be32(b, 0); box_end(b, stts)
+	stsc := box_begin(b, "stsc"); be32(b, 0); be32(b, 0); box_end(b, stsc)
+	stsz := box_begin(b, "stsz"); be32(b, 0); be32(b, 0); be32(b, 0); box_end(b, stsz)
+	stco := box_begin(b, "stco"); be32(b, 0); be32(b, 0); box_end(b, stco)
+	box_end(b, stbl)
+
+	box_end(b, minf)
+	box_end(b, mdia)
+	box_end(b, trak)
+
+	mvex := box_begin(b, "mvex")
+	trex := box_begin(b, "trex")
+	be32(b, 0)          // version=0, flags=0
+	be32(b, 1)          // track_ID=1
+	be32(b, 1)          // default_sample_description_index=1
+	be32(b, 1500)       // default_sample_duration (60fps)
+	be32(b, 0)          // default_sample_size
+	be32(b, 0x01010000) // default_sample_flags (non-sync P-frame)
+	box_end(b, trex)
+	box_end(b, mvex)
+
 	box_end(b, moov)
 
 	if !write_all_fd(w, b[:]) do return false
@@ -547,61 +508,56 @@ flush_fragment :: proc(w: ^Writer, next_pts_ns: i64) -> bool {
 	clear(&w.moof_buf)
 	b := &w.moof_buf
 
-	data_off_pos := 0
 	moof := box_begin(b, "moof")
-	{
-		mfhd := box_begin(b, "mfhd")
-		be32(b, 0)
-		be32(b, w.seq_num)
-		box_end(b, mfhd)
 
-		traf := box_begin(b, "traf")
-		{
-			tfhd := box_begin(b, "tfhd")
-			be32(b, 0x00020000) // default-base-is-moof
-			be32(b, 1)          // track_ID
-			box_end(b, tfhd)
+	mfhd := box_begin(b, "mfhd")
+	be32(b, 0)
+	be32(b, w.seq_num)
+	box_end(b, mfhd)
 
-			tfdt := box_begin(b, "tfdt")
-			append(b, 1, 0, 0, 0) // version=1 (64-bit baseMediaDecodeTime)
-			be64(b, w.base_decode_ts)
-			box_end(b, tfdt)
+	traf := box_begin(b, "traf")
 
-			trun := box_begin(b, "trun")
-			be32(b, 0x00000701) // data-offset + sample-duration + sample-size + sample-flags
-			be32(b, u32(cnt))
-			data_off_pos = len(b)
-			be32(b, 0) // placeholder: filled with moof_size + 8 once moof closes
+	tfhd := box_begin(b, "tfhd")
+	be32(b, 0x00020000) // default-base-is-moof
+	be32(b, 1)          // track_ID
+	box_end(b, tfhd)
 
-			frag_dur_total: u64 = 0
-			for i := 0; i < cnt; i += 1 {
-				s := w.frag_samples[i]
-				d: u32
-				if i + 1 < cnt {
-					t0 := u64(max(s.pts_ns, 0)) * ts / 1_000_000_000
-					t1 := u64(max(w.frag_samples[i+1].pts_ns, 0)) * ts / 1_000_000_000
-					d = t1 > t0 ? u32(min(t1 - t0, ts * 5)) : 1
-					w.last_dur = d
-				} else if next_pts_ns >= 0 {
-					t0 := u64(max(s.pts_ns, 0)) * ts / 1_000_000_000
-					t1 := u64(max(next_pts_ns, 0)) * ts / 1_000_000_000
-					d = t1 > t0 ? u32(min(t1 - t0, ts * 5)) : w.last_dur
-					w.last_dur = d
-				} else {
-					d = w.last_dur
-				}
-				frag_dur_total += u64(d)
-				// ISO BMFF sample_flags: sync IDR = 0x02000000 (depends_on=2), non-sync P = 0x01010000
-				sflags: u32 = (s.flags & 1) != 0 ? 0x02000000 : 0x01010000
-				be32(b, d)
-				be32(b, s.size)
-				be32(b, sflags)
-			}
-			box_end(b, trun)
-			w.base_decode_ts += frag_dur_total
+	tfdt := box_begin(b, "tfdt")
+	append(b, 1, 0, 0, 0) // version=1 (64-bit baseMediaDecodeTime)
+	be64(b, w.base_decode_ts)
+	box_end(b, tfdt)
+
+	trun := box_begin(b, "trun")
+	be32(b, 0x00000701) // data-offset + sample-duration + sample-size + sample-flags
+	be32(b, u32(cnt))
+	data_off_pos := len(b)
+	be32(b, 0) // placeholder: filled with moof_size + 8 once moof closes
+
+	frag_dur_total: u64 = 0
+	for i := 0; i < cnt; i += 1 {
+		s := w.frag_samples[i]
+		d := w.last_dur
+		if i + 1 < cnt {
+			t0 := u64(max(s.pts_ns, 0)) * ts / 1_000_000_000
+			t1 := u64(max(w.frag_samples[i+1].pts_ns, 0)) * ts / 1_000_000_000
+			d = t1 > t0 ? u32(min(t1 - t0, ts * 5)) : 1
+			w.last_dur = d
+		} else if next_pts_ns >= 0 {
+			t0 := u64(max(s.pts_ns, 0)) * ts / 1_000_000_000
+			t1 := u64(max(next_pts_ns, 0)) * ts / 1_000_000_000
+			d = t1 > t0 ? u32(min(t1 - t0, ts * 5)) : w.last_dur
+			w.last_dur = d
 		}
-		box_end(b, traf)
+		frag_dur_total += u64(d)
+		sflags: u32 = (s.flags & 1) != 0 ? 0x02000000 : 0x01010000
+		be32(b, d)
+		be32(b, s.size)
+		be32(b, sflags)
 	}
+	box_end(b, trun)
+	w.base_decode_ts += frag_dur_total
+
+	box_end(b, traf)
 	box_end(b, moof)
 
 	moof_sz := u32(len(b) - moof)

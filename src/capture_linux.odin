@@ -135,6 +135,33 @@ drm_fmt_to_vk :: proc(drm_fmt: u32) -> vk.Format {
 }
 
 @(private = "file")
+kms_resolve_slot :: proc(enc: ^Vk_Encoder, kms: rawptr, kinfo: ^KMS_Info, fb_id: u32, warned: ^bool) -> int {
+	if slot := vk_enc_find_kms_slot(enc, fb_id); slot >= 0 {
+		return slot
+	}
+	exp: KMS_FB_Export
+	if kms_cap_export_fb(kms, fb_id, &exp) != 0 {
+		return -1
+	}
+	if exp.width != kinfo.width || exp.height != kinfo.height {
+		close(exp.dmabuf_fd)
+		if !warned^ {
+			fmt.eprintfln("specula: KMS mode changed (%dx%d != %dx%d); waiting for %dx%d scanout",
+				exp.width, exp.height, kinfo.width, kinfo.height, kinfo.width, kinfo.height)
+			warned^ = true
+		}
+		return -1
+	}
+	sidx, sok := vk_enc_kms_import_slot(enc, fb_id, exp.width, exp.height, drm_fmt_to_vk(exp.drm_fmt), exp.modifier, exp.pitch, exp.offset, exp.dmabuf_fd)
+	if !sok {
+		close(exp.dmabuf_fd)
+		return -1
+	}
+	warned^ = false
+	return sidx
+}
+
+@(private = "file")
 run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c.int) -> bool {
 	enc: Vk_Encoder
 	enc.kms_mode = true
@@ -168,7 +195,6 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c
 	warned_res_mismatch := false
 
 	for {
-		// Non-blocking check for SIGINT/SIGTERM
 		pfd := Poll_Fd{fd = sfd, events = POLLIN}
 		if poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0 {
 			sig_buf: [128]u8
@@ -178,45 +204,21 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c
 		now := monotonic_ns()
 		if end_ns > 0 && now >= end_ns do break
 
-		fb_id := kms_cap_current_fb_id(kms)
-		if fb_id != 0 && (fb_id != last_fb_id || enc.frame_idx == 0) {
-			if min_interval_ns == 0 || last_frame_ns == 0 || (now - last_frame_ns) >= min_interval_ns {
-				slot := vk_enc_find_kms_slot(&enc, fb_id)
-				if slot < 0 {
-					exp: KMS_FB_Export
-					if kms_cap_export_fb(kms, fb_id, &exp) == 0 {
-						if exp.width == kinfo.width && exp.height == kinfo.height {
-							sidx, sok := vk_enc_kms_import_slot(&enc, fb_id, exp.width, exp.height, drm_fmt_to_vk(exp.drm_fmt), exp.modifier, exp.pitch, exp.offset, exp.dmabuf_fd)
-							if sok {
-								slot = sidx
-								warned_res_mismatch = false
-							} else {
-								close(exp.dmabuf_fd)
-							}
-						} else {
-							close(exp.dmabuf_fd)
-							if !warned_res_mismatch {
-								fmt.eprintfln("specula: KMS mode changed (%dx%d != %dx%d); waiting for %dx%d scanout",
-									exp.width, exp.height, kinfo.width, kinfo.height, kinfo.width, kinfo.height)
-								warned_res_mismatch = true
-							}
-						}
-					}
-				}
-				if slot >= 0 {
-					if !vk_enc_encode_frame(&enc, now, &w, nil, nil, slot) {
-						fmt.eprintln("specula: KMS encode frame failed")
-						break
-					}
-					last_fb_id = fb_id
-					last_frame_ns = now
-				}
-			}
-		}
+		defer if kms_cap_wait_vblank(kms) != 0 do time.sleep(2 * time.Millisecond)
 
-		if kms_cap_wait_vblank(kms) != 0 {
-			time.sleep(2 * time.Millisecond)
+		fb_id := kms_cap_current_fb_id(kms)
+		if fb_id == 0 || (fb_id == last_fb_id && enc.frame_idx > 0) do continue
+		if min_interval_ns > 0 && last_frame_ns > 0 && (now - last_frame_ns) < min_interval_ns do continue
+
+		slot := kms_resolve_slot(&enc, kms, kinfo, fb_id, &warned_res_mismatch)
+		if slot < 0 do continue
+
+		if !vk_enc_encode_frame(&enc, now, &w, nil, nil, slot) {
+			fmt.eprintln("specula: KMS encode frame failed")
+			break
 		}
+		last_fb_id = fb_id
+		last_frame_ns = now
 	}
 
 	vk_enc_stop_harvester(&enc)
@@ -231,6 +233,45 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: rawptr, kinfo: ^KMS_Info, sfd: c
 		)
 	}
 	return ok
+}
+
+@(private = "file")
+wl_wait_event :: proc(cap: rawptr, wl_fd, sfd: c.int, now, end_ns: i64, pts_ns: ^i64, fail_reason: ^u32) -> (st: c.int, stop: bool) {
+	st = wl_cap_check_pending(cap, pts_ns, fail_reason)
+	if st != 0 do return st, false
+
+	if wl_cap_prepare_read(cap) != 0 do return 0, true
+
+	st = wl_cap_check_pending(cap, pts_ns, fail_reason)
+	if st != 0 {
+		wl_cap_cancel_read(cap)
+		return st, false
+	}
+
+	timeout_ms: c.int = -1
+	if end_ns > 0 {
+		rem_ms := clamp((end_ns - now + 999_999) / 1_000_000, 1, 5000)
+		timeout_ms = c.int(rem_ms)
+	}
+	pfds := [2]Poll_Fd {
+		{fd = wl_fd, events = POLLIN},
+		{fd = sfd, events = POLLIN},
+	}
+	if poll(&pfds[0], 2, timeout_ms) < 0 {
+		wl_cap_cancel_read(cap)
+		return 0, false
+	}
+	if (pfds[1].revents & POLLIN) != 0 {
+		wl_cap_cancel_read(cap)
+		sig_buf: [128]u8
+		read(sfd, &sig_buf[0], len(sig_buf))
+		return 0, true
+	}
+	if (pfds[0].revents & POLLIN) == 0 {
+		wl_cap_cancel_read(cap)
+		return 0, false
+	}
+	return wl_cap_read_and_dispatch(cap, pts_ns, fail_reason), false
 }
 
 run_capture_loop :: proc(cfg: ^Config) -> bool {
@@ -317,82 +358,36 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 		return false
 	}
 
-	running := true
-	for running {
+	for {
 		now := monotonic_ns()
-		if end_ns > 0 && now >= end_ns {
-			break
-		}
+		if end_ns > 0 && now >= end_ns do break
 
-		// Check if a frame already arrived during dispatch
 		pts_ns: i64 = 0
 		fail_reason: u32 = 0
-		st := wl_cap_check_pending(cap, &pts_ns, &fail_reason)
+		st, stop := wl_wait_event(cap, wl_fd, sfd, now, end_ns, &pts_ns, &fail_reason)
+		if stop || st == -2 do break
+		if st == 0 do continue
 
-		if st == 0 {
-			if wl_cap_prepare_read(cap) != 0 do break
-
-			// Re-check after prepare_read dispatched pending queue
-			st = wl_cap_check_pending(cap, &pts_ns, &fail_reason)
-			if st != 0 {
-				wl_cap_cancel_read(cap)
-			} else {
-				timeout_ms: c.int = -1
-				if end_ns > 0 {
-					rem_ms := (end_ns - now + 999_999) / 1_000_000
-					if rem_ms < 1 do rem_ms = 1
-					if rem_ms > 5000 do rem_ms = 5000
-					timeout_ms = c.int(rem_ms)
-				}
-				pfds := [2]Poll_Fd {
-					{fd = wl_fd, events = POLLIN},
-					{fd = sfd, events = POLLIN},
-				}
-				pr := poll(&pfds[0], 2, timeout_ms)
-				if pr < 0 {
-					wl_cap_cancel_read(cap)
-					continue
-				}
-				if (pfds[1].revents & POLLIN) != 0 {
-					wl_cap_cancel_read(cap)
-					sig_buf: [128]u8
-					read(sfd, &sig_buf[0], len(sig_buf))
-					break
-				}
-				if (pfds[0].revents & POLLIN) != 0 {
-					st = wl_cap_read_and_dispatch(cap, &pts_ns, &fail_reason)
-				} else {
-					wl_cap_cancel_read(cap)
-					continue
-				}
-			}
+		if st == -1 {
+			if fail_reason == 2 do break // STOPPED
+			if wl_cap_request_frame(cap) != 0 do break
+			continue
 		}
 
-		if st == 1 {
-			if pts_ns <= 0 do pts_ns = monotonic_ns()
-			want_more := !(end_ns > 0 && monotonic_ns() >= end_ns)
-			if min_interval_ns == 0 || last_frame_ns == 0 || (pts_ns - last_frame_ns) >= min_interval_ns {
-				cb: proc(rawptr) = want_more ? req_next_cb : nil
-				if !vk_enc_encode_frame(&enc, pts_ns, &w, cb, cap) {
-					fmt.eprintln("specula: encode frame failed")
-					running = false
-					break
-				}
-				last_frame_ns = pts_ns
-				if !want_more do break
-			} else {
-				if !want_more do break
-				if wl_cap_request_frame(cap) != 0 do break
-			}
-		} else if st == -1 {
-			// Transient capture failure (e.g. buffer resize/skipped frame) -> retry
-			if fail_reason == 2 { // STOPPED
-				break
-			}
-			if wl_cap_request_frame(cap) != 0 do break
-		} else if st == -2 {
+		if pts_ns <= 0 do pts_ns = monotonic_ns()
+		want_more := !(end_ns > 0 && monotonic_ns() >= end_ns)
+		if min_interval_ns > 0 && last_frame_ns > 0 && (pts_ns - last_frame_ns) < min_interval_ns {
+			if !want_more || wl_cap_request_frame(cap) != 0 do break
+			continue
+		}
+
+		cb: proc(rawptr) = want_more ? req_next_cb : nil
+		if !vk_enc_encode_frame(&enc, pts_ns, &w, cb, cap) {
+			fmt.eprintln("specula: encode frame failed")
 			break
 		}
+		last_frame_ns = pts_ns
+		if !want_more do break
 	}
 
 	vk_enc_stop_harvester(&enc)
