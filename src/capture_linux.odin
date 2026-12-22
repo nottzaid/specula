@@ -3,38 +3,10 @@ package specula
 
 import "core:c"
 import "core:fmt"
-import "core:strings"
 import "core:sys/linux"
 import "core:time"
 import vk "vendor:vulkan"
 import "../mp4"
-
-foreign import wlprotos {
-	"../wayland/libwlprotos.a",
-	"system:wayland-client",
-}
-
-WL_Cap_Info :: struct {
-	width:      u32,
-	height:     u32,
-	refresh_hz: u32,
-	drm_fmt:    u32,
-	nmods:      u32,
-	mods:       [32]u64,
-}
-
-@(default_calling_convention = "c")
-foreign wlprotos {
-	wl_cap_open              :: proc(output_name: cstring, paint_cursor: c.int, out_info: ^WL_Cap_Info) -> rawptr ---
-	wl_cap_attach_dmabuf     :: proc(cap: rawptr, fd: c.int, stride: u32, offset: u32, mod: u64) -> c.int ---
-	wl_cap_request_frame     :: proc(cap: rawptr) -> c.int ---
-	wl_cap_fd                :: proc(cap: rawptr) -> c.int ---
-	wl_cap_prepare_read      :: proc(cap: rawptr) -> c.int ---
-	wl_cap_cancel_read       :: proc(cap: rawptr) ---
-	wl_cap_read_and_dispatch :: proc(cap: rawptr, out_pts_ns: ^i64, out_fail_reason: ^u32) -> c.int ---
-	wl_cap_check_pending     :: proc(cap: rawptr, out_pts_ns: ^i64, out_fail_reason: ^u32) -> c.int ---
-	wl_cap_close             :: proc(cap: rawptr) ---
-}
 
 foreign import libc_sys "system:c"
 @(default_calling_convention = "c")
@@ -59,16 +31,16 @@ Sig_Set :: struct {
 	val: [16]c.ulong,
 }
 
-POLLIN           :: c.short(0x0001)
-SIG_BLOCK        :: c.int(0)
-SIGINT           :: c.int(2)
-SIGTERM          :: c.int(15)
-SFD_NONBLOCK     :: c.int(0o4000)
-SFD_CLOEXEC      :: c.int(0o2000000)
-PRIO_PROCESS     :: c.int(0)
-SYS_ioprio_set   :: c.long(251) // x86_64
-IOPRIO_WHO_PROC  :: c.int(1)
-IOPRIO_IDLE_7    :: c.int((3 << 13) | 7)
+POLLIN          :: c.short(0x0001)
+SIG_BLOCK       :: c.int(0)
+SIGINT          :: c.int(2)
+SIGTERM         :: c.int(15)
+SFD_NONBLOCK    :: c.int(0o4000)
+SFD_CLOEXEC     :: c.int(0o2000000)
+PRIO_PROCESS    :: c.int(0)
+SYS_ioprio_set  :: c.long(251) // x86_64
+IOPRIO_WHO_PROC :: c.int(1)
+IOPRIO_IDLE_7   :: c.int((3 << 13) | 7)
 
 foreign import libvk "system:vulkan"
 @(default_calling_convention = "c")
@@ -96,7 +68,7 @@ monotonic_ns :: proc() -> i64 {
 
 @(private = "file")
 req_next_cb :: proc(ctx: rawptr) {
-	wl_cap_request_frame(ctx)
+	wl_cap_request_frame((^WL_Cap)(ctx))
 }
 
 drm_fmt_to_vk :: proc(drm_fmt: u32) -> vk.Format {
@@ -207,45 +179,6 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: ^KMS_Cap, sfd: c.int) -> bool {
 	return ok
 }
 
-@(private = "file")
-wl_wait_event :: proc(cap: rawptr, wl_fd, sfd: c.int, now, end_ns: i64, pts_ns: ^i64, fail_reason: ^u32) -> (st: c.int, stop: bool) {
-	st = wl_cap_check_pending(cap, pts_ns, fail_reason)
-	if st != 0 do return st, false
-
-	if wl_cap_prepare_read(cap) != 0 do return 0, true
-
-	st = wl_cap_check_pending(cap, pts_ns, fail_reason)
-	if st != 0 {
-		wl_cap_cancel_read(cap)
-		return st, false
-	}
-
-	timeout_ms: c.int = -1
-	if end_ns > 0 {
-		rem_ms := clamp((end_ns - now + 999_999) / 1_000_000, 1, 5000)
-		timeout_ms = c.int(rem_ms)
-	}
-	pfds := [2]Poll_Fd {
-		{fd = wl_fd, events = POLLIN},
-		{fd = sfd, events = POLLIN},
-	}
-	if poll(&pfds[0], 2, timeout_ms) < 0 {
-		wl_cap_cancel_read(cap)
-		return 0, false
-	}
-	if (pfds[1].revents & POLLIN) != 0 {
-		wl_cap_cancel_read(cap)
-		sig_buf: [128]u8
-		read(sfd, &sig_buf[0], len(sig_buf))
-		return 0, true
-	}
-	if (pfds[0].revents & POLLIN) == 0 {
-		wl_cap_cancel_read(cap)
-		return 0, false
-	}
-	return wl_cap_read_and_dispatch(cap, pts_ns, fail_reason), false
-}
-
 run_capture_loop :: proc(cfg: ^Config) -> bool {
 	lower_process_priority()
 
@@ -275,32 +208,28 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 	if !vk_enc_init_device(&enc) do return false
 	defer vk_enc_destroy(&enc)
 
-	out_cstr: cstring = len(cfg.output) > 0 ? strings.clone_to_cstring(cfg.output) : nil
-	defer if out_cstr != nil do delete(out_cstr)
-
 	// 2. Open Wayland capture session
-	info: WL_Cap_Info
-	cap := wl_cap_open(out_cstr, cfg.cursor ? 1 : 0, &info)
-	if cap == nil do return false
-	defer wl_cap_close(cap)
+	cap: WL_Cap
+	if !wl_cap_open(&cap, cfg.output, cfg.cursor) do return false
+	defer wl_cap_close(&cap)
 
-	vk_fmt := drm_fmt_to_vk(info.drm_fmt)
-	dmabuf_fd, dmabuf_ok := vk_enc_create_dmabuf_capture(&enc, info.width, info.height, vk_fmt, info.mods[:info.nmods])
+	vk_fmt := drm_fmt_to_vk(cap.drm_fmt)
+	dmabuf_fd, dmabuf_ok := vk_enc_create_dmabuf_capture(&enc, cap.width, cap.height, vk_fmt, cap.mods[:cap.nmods])
 	if !dmabuf_ok do return false
 
-	if wl_cap_attach_dmabuf(cap, dmabuf_fd, u32(enc.cap_stride), u32(enc.cap_offset), enc.cap_drm_mod) != 0 {
+	if !wl_cap_attach_dmabuf(&cap, dmabuf_fd, u32(enc.cap_stride), u32(enc.cap_offset), enc.cap_drm_mod) {
 		fmt.eprintln("specula: failed to attach DMA-BUF to Wayland")
 		return false
 	}
 
 	// 3. Open streaming fragmented MP4 writer (posix_fadvise DONTNEED on every GOP flush)
 	w: mp4.Writer
-	if !mp4.open(&w, cfg.file, info.width, info.height) {
+	if !mp4.open(&w, cfg.file, cap.width, cap.height) {
 		fmt.eprintfln("specula: failed to open output '%s'", cfg.file)
 		return false
 	}
 
-	if !vk_enc_setup_pipeline(&enc, info.width, info.height, info.refresh_hz, cfg.qp, cfg.idr_interval, &w) {
+	if !vk_enc_setup_pipeline(&enc, cap.width, cap.height, cap.refresh_hz, cfg.qp, cfg.idr_interval, &w) {
 		mp4.close(&w)
 		return false
 	}
@@ -308,21 +237,20 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 	vram_b, sys_b := vk_enc_get_budget(&enc)
 	if cfg.stats {
 		fmt.eprintfln(
-			"specula: [Wayland] %dx%d -> %s | qp=%d | VkHeap0(VRAM)=%d B (%.3f MiB) | VkHeap1(SYS)=%d B (%.3f MiB)",
-			info.width, info.height, cfg.file, cfg.qp,
+			"specula: [Wayland] %dx%d@%dHz -> %s | qp=%d | VkHeap0(VRAM)=%d B (%.3f MiB) | VkHeap1(SYS)=%d B (%.3f MiB)",
+			cap.width, cap.height, cap.refresh_hz, cfg.file, cfg.qp,
 			vram_b, f64(vram_b) / 1048576.0,
 			sys_b, f64(sys_b) / 1048576.0,
 		)
 	}
 
 	// 4. Event-driven capture + encode loop
-	wl_fd := wl_cap_fd(cap)
 	start_ns := monotonic_ns()
 	end_ns: i64 = cfg.duration_sec > 0 ? start_ns + i64(cfg.duration_sec * 1e9) : 0
 	min_interval_ns: i64 = cfg.max_fps > 0 ? i64(1_000_000_000 / cfg.max_fps) : 0
 	last_frame_ns: i64 = 0
 
-	if wl_cap_request_frame(cap) != 0 {
+	if !wl_cap_request_frame(&cap) {
 		mp4.close(&w)
 		return false
 	}
@@ -331,27 +259,25 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 		now := monotonic_ns()
 		if end_ns > 0 && now >= end_ns do break
 
-		pts_ns: i64 = 0
-		fail_reason: u32 = 0
-		st, stop := wl_wait_event(cap, wl_fd, sfd, now, end_ns, &pts_ns, &fail_reason)
+		st, stop := wl_cap_wait_event(&cap, sfd, now, end_ns)
 		if stop || st == -2 do break
 		if st == 0 do continue
 
 		if st == -1 {
-			if fail_reason == 2 do break // STOPPED
-			if wl_cap_request_frame(cap) != 0 do break
+			if cap.fail_reason == 2 do break // STOPPED
+			if !wl_cap_request_frame(&cap) do break
 			continue
 		}
 
-		if pts_ns <= 0 do pts_ns = monotonic_ns()
+		pts_ns := cap.pts_ns > 0 ? cap.pts_ns : monotonic_ns()
 		want_more := !(end_ns > 0 && monotonic_ns() >= end_ns)
 		if min_interval_ns > 0 && last_frame_ns > 0 && (pts_ns - last_frame_ns) < min_interval_ns {
-			if !want_more || wl_cap_request_frame(cap) != 0 do break
+			if !want_more || !wl_cap_request_frame(&cap) do break
 			continue
 		}
 
 		cb: proc(rawptr) = want_more ? req_next_cb : nil
-		if !vk_enc_encode_frame(&enc, pts_ns, &w, cb, cap) {
+		if !vk_enc_encode_frame(&enc, pts_ns, &w, cb, &cap) {
 			fmt.eprintln("specula: encode frame failed")
 			break
 		}

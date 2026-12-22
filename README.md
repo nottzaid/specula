@@ -19,13 +19,15 @@ Press `Ctrl+C` to stop.
 
 ## Build
 
-Requires a GPU with Vulkan H.264 encode (`VK_KHR_video_encode_h264`), Odin, a C compiler, and `glslc`. On Linux you also need `libdrm`, `wayland`, and `vulkan-icd-loader`; cross-compiling for Windows needs `x86_64-w64-mingw32-gcc`.
+Requires a GPU with Vulkan H.264 encode (`VK_KHR_video_encode_h264`), Odin, and `glslc`. On Linux you also need `vulkan-icd-loader`; cross-compiling for Windows from Linux needs `x86_64-w64-mingw32-gcc`.
 
 ```sh
-make            # build ./specula
-make install    # install to ~/.local/bin/specula
-make win        # cross-compile ./specula.exe
+./build.sh          # build ./specula
+./build.sh install  # install to ~/.local/bin/specula
+./build.sh win      # cross-compile ./specula.exe
 ```
+
+On Windows, compile the shader and run `odin build src -out:specula.exe -o:speed` directly.
 
 On Linux, grant `CAP_SYS_ADMIN` once so `specula` can read the display directly without going through the compositor:
 
