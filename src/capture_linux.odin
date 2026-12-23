@@ -71,6 +71,14 @@ drm_fmt_to_vk :: proc(drm_fmt: u32) -> vk.Format {
 	if drm_fmt == 0x34324258 || drm_fmt == 0x34324241 {
 		return .R8G8B8A8_UNORM
 	}
+	// XB30 (0x30334258) / AB30 (0x30334241) -> A2B10G10R10_UNORM_PACK32
+	if drm_fmt == 0x30334258 || drm_fmt == 0x30334241 {
+		return .A2B10G10R10_UNORM_PACK32
+	}
+	// XR30 (0x30335258) / AR30 (0x30335241) -> A2R10G10B10_UNORM_PACK32
+	if drm_fmt == 0x30335258 || drm_fmt == 0x30335241 {
+		return .A2R10G10B10_UNORM_PACK32
+	}
 	// XR24 (0x34325258) / AR24 (0x34325241) -> B8G8R8A8_UNORM
 	return .B8G8R8A8_UNORM
 }
