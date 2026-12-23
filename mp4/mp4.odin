@@ -40,8 +40,8 @@ when ODIN_OS == .Linux {
 // - Every completed GOP on disk is immediately playable even after kill -9 or power loss!
 // - Strictly O(1) RAM regardless of recording length (no unbounded sample table).
 
-MP4_QUEUE_CAP :: 64               // 64-frame (~1.2s) async disk queue
-MP4_RING_CAP  :: 16 * 1024 * 1024 // 16 MiB pre-allocated ring: 0 per-frame malloc/mmap/TLB shootdowns!
+MP4_QUEUE_CAP :: 64              // 64-frame async disk queue
+MP4_RING_CAP  :: 8 * 1024 * 1024 // 8 MiB pre-allocated ring: 0 per-frame malloc/mmap/TLB shootdowns!
 
 Frag_Sample :: struct {
 	size:   u32,

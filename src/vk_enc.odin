@@ -175,6 +175,64 @@ Vk_Encoder :: struct {
 }
 
 @(private = "file")
+create_image_view :: proc(e: ^Vk_Encoder, img: vk.Image, fmt: vk.Format, aspect := vk.ImageAspectFlags{.COLOR}, layer: u32 = 0, pnext: rawptr = nil) -> (v: vk.ImageView, ok: bool) {
+	vi := vk.ImageViewCreateInfo {
+		sType = .IMAGE_VIEW_CREATE_INFO, pNext = pnext, image = img, viewType = .D2, format = fmt,
+		subresourceRange = {aspectMask = aspect, levelCount = 1, baseArrayLayer = layer, layerCount = 1},
+	}
+	ok = vk.CreateImageView(e.dev, &vi, nil, &v) == .SUCCESS
+	return
+}
+
+@(private = "file")
+create_bound_image :: proc(e: ^Vk_Encoder, ci: ^vk.ImageCreateInfo, prefer_dev_local := true, host_vis := false) -> (img: vk.Image, dmem: vk.DeviceMemory, ok: bool) {
+	if vk.CreateImage(e.dev, ci, nil, &img) != .SUCCESS do return
+	mr: vk.MemoryRequirements
+	vk.GetImageMemoryRequirements(e.dev, img, &mr)
+	mt, mok := find_mem_type(&e.mem_props, mr.memoryTypeBits, prefer_dev_local, host_vis)
+	ai := vk.MemoryAllocateInfo{sType = .MEMORY_ALLOCATE_INFO, allocationSize = mr.size, memoryTypeIndex = mt}
+	if !mok || vk.AllocateMemory(e.dev, &ai, nil, &dmem) != .SUCCESS || vk.BindImageMemory(e.dev, img, dmem, 0) != .SUCCESS {
+		if dmem != 0 do vk.FreeMemory(e.dev, dmem, nil)
+		vk.DestroyImage(e.dev, img, nil)
+		return 0, 0, false
+	}
+	return img, dmem, true
+}
+
+@(private = "file")
+write_compute_ds :: proc(e: ^Vk_Encoder, ds: vk.DescriptorSet, cap_v, y_v, uv_v, cur_v: vk.ImageView) {
+	infos := [4]vk.DescriptorImageInfo {
+		{imageView = cap_v, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+		{imageView = y_v,   imageLayout = .GENERAL},
+		{imageView = uv_v,  imageLayout = .GENERAL},
+		{imageView = cur_v, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
+	}
+	writes := [4]vk.WriteDescriptorSet {
+		{sType = .WRITE_DESCRIPTOR_SET, dstSet = ds, dstBinding = 0, descriptorCount = 1, descriptorType = .SAMPLED_IMAGE, pImageInfo = &infos[0]},
+		{sType = .WRITE_DESCRIPTOR_SET, dstSet = ds, dstBinding = 1, descriptorCount = 1, descriptorType = .STORAGE_IMAGE, pImageInfo = &infos[1]},
+		{sType = .WRITE_DESCRIPTOR_SET, dstSet = ds, dstBinding = 2, descriptorCount = 1, descriptorType = .STORAGE_IMAGE, pImageInfo = &infos[2]},
+		{sType = .WRITE_DESCRIPTOR_SET, dstSet = ds, dstBinding = 3, descriptorCount = 1, descriptorType = .SAMPLED_IMAGE, pImageInfo = &infos[3]},
+	}
+	vk.UpdateDescriptorSets(e.dev, 4, &writes[0], 0, nil)
+}
+
+@(private = "file")
+img_barrier :: proc(
+	img: vk.Image,
+	old_lay, new_lay: vk.ImageLayout,
+	src_acc, dst_acc: vk.AccessFlags,
+	src_q := vk.QUEUE_FAMILY_IGNORED,
+	dst_q := vk.QUEUE_FAMILY_IGNORED,
+	layer: u32 = 0,
+) -> vk.ImageMemoryBarrier {
+	return {
+		sType = .IMAGE_MEMORY_BARRIER, srcAccessMask = src_acc, dstAccessMask = dst_acc,
+		oldLayout = old_lay, newLayout = new_lay, srcQueueFamilyIndex = src_q, dstQueueFamilyIndex = dst_q,
+		image = img, subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, baseArrayLayer = layer, layerCount = 1},
+	}
+}
+
+@(private = "file")
 find_mem_type :: proc(mp: ^vk.PhysicalDeviceMemoryProperties, bits: u32, prefer_dev_local: bool, require_host_vis := false, prefer_cached := false) -> (u32, bool) {
 	best_idx: u32 = 0
 	best_score := 0
@@ -465,15 +523,9 @@ when ODIN_OS == .Linux {
 			}
 			fds[ri] = out_fd
 
-			vi := vk.ImageViewCreateInfo {
-				sType            = .IMAGE_VIEW_CREATE_INFO,
-				image            = rs.cap_img,
-				viewType         = .D2,
-				format           = vk_fmt,
-				subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-			}
-			if r := vk.CreateImageView(e.dev, &vi, nil, &rs.cap_view); r != .SUCCESS {
-				fmt.eprintfln("specula: CreateImageView(cap[%d]) failed: %v", ri, r)
+			vok: bool
+			if rs.cap_view, vok = create_image_view(e, rs.cap_img, vk_fmt); !vok {
+				fmt.eprintfln("specula: CreateImageView(cap[%d]) failed", ri)
 				return fds, false
 			}
 		}
@@ -540,14 +592,12 @@ when ODIN_OS == .Linux {
 			return 0, 0, 0, false
 		}
 		// Vulkan now owns dmabuf_fd on successful AllocateMemory.
-		vi := vk.ImageViewCreateInfo {
-			sType            = .IMAGE_VIEW_CREATE_INFO,
-			image            = img,
-			viewType         = .D2,
-			format           = vk_fmt,
-			subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
+		vok: bool
+		if vk.BindImageMemory(e.dev, img, dmem, 0) != .SUCCESS {
+			vk.DestroyImage(e.dev, img, nil); vk.FreeMemory(e.dev, dmem, nil)
+			return 0, 0, 0, false
 		}
-		if vk.BindImageMemory(e.dev, img, dmem, 0) != .SUCCESS || vk.CreateImageView(e.dev, &vi, nil, &view) != .SUCCESS {
+		if view, vok = create_image_view(e, img, vk_fmt); !vok {
 			vk.DestroyImage(e.dev, img, nil); vk.FreeMemory(e.dev, dmem, nil)
 			return 0, 0, 0, false
 		}
@@ -613,19 +663,7 @@ when ODIN_OS == .Linux {
 
 		cur_v := e.cur_view != 0 ? e.cur_view : e.dummy_cur_view
 		for ri in 0..<ENC_RING {
-			infos := [4]vk.DescriptorImageInfo {
-				{imageView = s.view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-				{imageView = e.ring[ri].nv12_y_view, imageLayout = .GENERAL},
-				{imageView = e.ring[ri].nv12_uv_view, imageLayout = .GENERAL},
-				{imageView = cur_v, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-			}
-			writes := [4]vk.WriteDescriptorSet {
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = s.desc_sets[ri], dstBinding = 0, descriptorCount = 1, descriptorType = .SAMPLED_IMAGE, pImageInfo = &infos[0]},
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = s.desc_sets[ri], dstBinding = 1, descriptorCount = 1, descriptorType = .STORAGE_IMAGE, pImageInfo = &infos[1]},
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = s.desc_sets[ri], dstBinding = 2, descriptorCount = 1, descriptorType = .STORAGE_IMAGE, pImageInfo = &infos[2]},
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = s.desc_sets[ri], dstBinding = 3, descriptorCount = 1, descriptorType = .SAMPLED_IMAGE, pImageInfo = &infos[3]},
-			}
-			vk.UpdateDescriptorSets(e.dev, 4, &writes[0], 0, nil)
+			write_compute_ds(e, s.desc_sets[ri], s.view, e.ring[ri].nv12_y_view, e.ring[ri].nv12_uv_view, cur_v)
 		}
 
 		s.fb_id = fb_id
@@ -704,15 +742,9 @@ when ODIN_OS == .Linux {
 				return false
 			}
 
-			vi := vk.ImageViewCreateInfo {
-				sType            = .IMAGE_VIEW_CREATE_INFO,
-				image            = rs.cap_img,
-				viewType         = .D2,
-				format           = .B8G8R8A8_UNORM,
-				subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-			}
-			if r := vk.CreateImageView(e.dev, &vi, nil, &rs.cap_view); r != .SUCCESS {
-				fmt.eprintfln("specula: CreateImageView(win_cap[%d]) failed: %v", ri, r)
+			vok: bool
+			if rs.cap_view, vok = create_image_view(e, rs.cap_img, .B8G8R8A8_UNORM); !vok {
+				fmt.eprintfln("specula: CreateImageView(win_cap[%d]) failed", ri)
 				return false
 			}
 		}
@@ -727,43 +759,26 @@ when ODIN_OS == .Linux {
 			destroy_cursor_res(e)
 
 			ci := vk.ImageCreateInfo {
-				sType         = .IMAGE_CREATE_INFO,
-				imageType     = .D2,
-				format        = .R8G8B8A8_UNORM,
-				extent        = {width, height, 1},
-				mipLevels     = 1,
-				arrayLayers   = 1,
-				samples       = {._1},
-				tiling        = .LINEAR,
-				usage         = {.SAMPLED},
-				sharingMode   = .EXCLUSIVE,
-				initialLayout = .PREINITIALIZED,
+				sType = .IMAGE_CREATE_INFO, imageType = .D2, format = .R8G8B8A8_UNORM, extent = {width, height, 1},
+				mipLevels = 1, arrayLayers = 1, samples = {._1}, tiling = .LINEAR, usage = {.SAMPLED},
+				sharingMode = .EXCLUSIVE, initialLayout = .PREINITIALIZED,
 			}
-			if vk.CreateImage(e.dev, &ci, nil, &e.cur_img) != .SUCCESS do return false
+			iok: bool
+			if e.cur_img, e.cur_mem, iok = create_bound_image(e, &ci, false, true); !iok do return false
 			mr: vk.MemoryRequirements
 			vk.GetImageMemoryRequirements(e.dev, e.cur_img, &mr)
-			mt, mok := find_mem_type(&e.mem_props, mr.memoryTypeBits, false, true, false)
-			ai := vk.MemoryAllocateInfo{sType = .MEMORY_ALLOCATE_INFO, allocationSize = mr.size, memoryTypeIndex = mt}
-			if !mok || vk.AllocateMemory(e.dev, &ai, nil, &e.cur_mem) != .SUCCESS || vk.BindImageMemory(e.dev, e.cur_img, e.cur_mem, 0) != .SUCCESS {
-				destroy_cursor_res(e)
-				return false
-			}
-			sub := vk.ImageSubresource{aspectMask = {.COLOR}, mipLevel = 0, arrayLayer = 0}
+			sub := vk.ImageSubresource{aspectMask = {.COLOR}}
 			lay: vk.SubresourceLayout
 			vk.GetImageSubresourceLayout(e.dev, e.cur_img, &sub, &lay)
 			mapped: rawptr
-			vi := vk.ImageViewCreateInfo {
-				sType            = .IMAGE_VIEW_CREATE_INFO,
-				image            = e.cur_img,
-				viewType         = .D2,
-				format           = .R8G8B8A8_UNORM,
-				subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-			}
-			if vk.MapMemory(e.dev, e.cur_mem, lay.offset, mr.size - lay.offset, {}, &mapped) != .SUCCESS || vk.CreateImageView(e.dev, &vi, nil, &e.cur_view) != .SUCCESS {
-				destroy_cursor_res(e)
-				return false
+			vok: bool
+			if vk.MapMemory(e.dev, e.cur_mem, lay.offset, mr.size - lay.offset, {}, &mapped) != .SUCCESS {
+				destroy_cursor_res(e); return false
 			}
 			e.cur_mapped, e.cur_pitch = cast([^]u8)mapped, u64(lay.rowPitch)
+			if e.cur_view, vok = create_image_view(e, e.cur_img, .R8G8B8A8_UNORM); !vok {
+				destroy_cursor_res(e); return false
+			}
 			e.cur_w, e.cur_h, e.cur_is_external = width, height, false
 			vk_enc_bind_cursor_view(e, e.cur_view)
 		} else {
@@ -882,119 +897,39 @@ vk_enc_setup_pipeline :: proc(e: ^Vk_Encoder, width, height, refresh_hz: u32, qp
 	// 1. ENC_RING NV12 encode source images
 	mr: vk.MemoryRequirements
 	mtype: u32
-	m_ok: bool
+	m_ok, vok: bool
 	ai: vk.MemoryAllocateInfo
 	qfams := [2]u32{e.compute_family, e.encode_family}
 	src_ci := vk.ImageCreateInfo {
-		sType                 = .IMAGE_CREATE_INFO,
-		pNext                 = &prof_list,
-		flags                 = {.MUTABLE_FORMAT, .EXTENDED_USAGE},
-		imageType             = .D2,
-		format                = .G8_B8R8_2PLANE_420_UNORM,
-		extent                = {e.coded_w, e.coded_h, 1},
-		mipLevels             = 1,
-		arrayLayers           = 1,
-		samples               = {._1},
-		tiling                = .OPTIMAL,
-		usage                 = {.VIDEO_ENCODE_SRC_KHR, .STORAGE},
+		sType = .IMAGE_CREATE_INFO, pNext = &prof_list, flags = {.MUTABLE_FORMAT, .EXTENDED_USAGE},
+		imageType = .D2, format = .G8_B8R8_2PLANE_420_UNORM, extent = {e.coded_w, e.coded_h, 1},
+		mipLevels = 1, arrayLayers = 1, samples = {._1}, tiling = .OPTIMAL, usage = {.VIDEO_ENCODE_SRC_KHR, .STORAGE},
 		sharingMode           = e.compute_family == e.encode_family ? .EXCLUSIVE : .CONCURRENT,
 		queueFamilyIndexCount = e.compute_family == e.encode_family ? 0 : 2,
 		pQueueFamilyIndices   = e.compute_family == e.encode_family ? nil : &qfams[0],
 		initialLayout         = .UNDEFINED,
 	}
-	for ri in 0..<ENC_RING {
-		rs := &e.ring[ri]
-		if r := vk.CreateImage(e.dev, &src_ci, nil, &rs.nv12_src_img); r != .SUCCESS {
-			fmt.eprintfln("specula: CreateImage(nv12_src[%d]) failed: %v", ri, r)
-			return false
-		}
-		vk.GetImageMemoryRequirements(e.dev, rs.nv12_src_img, &mr)
-		mtype, m_ok = find_mem_type(&e.mem_props, mr.memoryTypeBits, true)
-		if !m_ok do return false
-		ai = vk.MemoryAllocateInfo{sType = .MEMORY_ALLOCATE_INFO, allocationSize = mr.size, memoryTypeIndex = mtype}
-		if r := vk.AllocateMemory(e.dev, &ai, nil, &rs.nv12_src_mem); r != .SUCCESS do return false
-		if r := vk.BindImageMemory(e.dev, rs.nv12_src_img, rs.nv12_src_mem, 0); r != .SUCCESS do return false
-	}
-
 	storage_usage := vk.ImageViewUsageCreateInfo{sType = .IMAGE_VIEW_USAGE_CREATE_INFO, usage = {.STORAGE}}
 	enc_src_usage := vk.ImageViewUsageCreateInfo{sType = .IMAGE_VIEW_USAGE_CREATE_INFO, usage = {.VIDEO_ENCODE_SRC_KHR}}
 
 	for ri in 0..<ENC_RING {
 		rs := &e.ring[ri]
 		rs.bs_offset = vk.DeviceSize(ri * BITSTREAM_BUF_SIZE)
-		y_vi := vk.ImageViewCreateInfo {
-			sType            = .IMAGE_VIEW_CREATE_INFO,
-			pNext            = &storage_usage,
-			image            = rs.nv12_src_img,
-			viewType         = .D2,
-			format           = .R8_UNORM,
-			subresourceRange = {aspectMask = {.PLANE_0}, levelCount = 1, layerCount = 1},
-		}
-		if r := vk.CreateImageView(e.dev, &y_vi, nil, &rs.nv12_y_view); r != .SUCCESS {
-			fmt.eprintfln("specula: CreateImageView(Y) failed: %v", r)
-			return false
-		}
-		uv_vi := vk.ImageViewCreateInfo {
-			sType            = .IMAGE_VIEW_CREATE_INFO,
-			pNext            = &storage_usage,
-			image            = rs.nv12_src_img,
-			viewType         = .D2,
-			format           = .R8G8_UNORM,
-			subresourceRange = {aspectMask = {.PLANE_1}, levelCount = 1, layerCount = 1},
-		}
-		if r := vk.CreateImageView(e.dev, &uv_vi, nil, &rs.nv12_uv_view); r != .SUCCESS {
-			fmt.eprintfln("specula: CreateImageView(UV) failed: %v", r)
-			return false
-		}
-		enc_vi := vk.ImageViewCreateInfo {
-			sType            = .IMAGE_VIEW_CREATE_INFO,
-			pNext            = &enc_src_usage,
-			image            = rs.nv12_src_img,
-			viewType         = .D2,
-			format           = .G8_B8R8_2PLANE_420_UNORM,
-			subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-		}
-		if r := vk.CreateImageView(e.dev, &enc_vi, nil, &rs.nv12_enc_view); r != .SUCCESS {
-			fmt.eprintfln("specula: CreateImageView(enc_src) failed: %v", r)
-			return false
-		}
+		if rs.nv12_src_img, rs.nv12_src_mem, vok = create_bound_image(e, &src_ci); !vok do return false
+		if rs.nv12_y_view,   vok = create_image_view(e, rs.nv12_src_img, .R8_UNORM, {.PLANE_0}, 0, &storage_usage); !vok do return false
+		if rs.nv12_uv_view,  vok = create_image_view(e, rs.nv12_src_img, .R8G8_UNORM, {.PLANE_1}, 0, &storage_usage); !vok do return false
+		if rs.nv12_enc_view, vok = create_image_view(e, rs.nv12_src_img, .G8_B8R8_2PLANE_420_UNORM, {.COLOR}, 0, &enc_src_usage); !vok do return false
 	}
 
 	// 2. DPB image (2 layers in VRAM)
 	dpb_ci := vk.ImageCreateInfo {
-		sType         = .IMAGE_CREATE_INFO,
-		pNext         = &prof_list,
-		imageType     = .D2,
-		format        = .G8_B8R8_2PLANE_420_UNORM,
-		extent        = {e.coded_w, e.coded_h, 1},
-		mipLevels     = 1,
-		arrayLayers   = 2,
-		samples       = {._1},
-		tiling        = .OPTIMAL,
-		usage         = {.VIDEO_ENCODE_DPB_KHR},
-		sharingMode   = .EXCLUSIVE,
-		initialLayout = .UNDEFINED,
+		sType = .IMAGE_CREATE_INFO, pNext = &prof_list, imageType = .D2, format = .G8_B8R8_2PLANE_420_UNORM,
+		extent = {e.coded_w, e.coded_h, 1}, mipLevels = 1, arrayLayers = 2, samples = {._1},
+		tiling = .OPTIMAL, usage = {.VIDEO_ENCODE_DPB_KHR}, sharingMode = .EXCLUSIVE, initialLayout = .UNDEFINED,
 	}
-	if r := vk.CreateImage(e.dev, &dpb_ci, nil, &e.dpb_img); r != .SUCCESS {
-		fmt.eprintfln("specula: CreateImage(dpb) failed: %v", r)
-		return false
-	}
-	vk.GetImageMemoryRequirements(e.dev, e.dpb_img, &mr)
-	mtype, m_ok = find_mem_type(&e.mem_props, mr.memoryTypeBits, true)
-	if !m_ok do return false
-	ai = vk.MemoryAllocateInfo{sType = .MEMORY_ALLOCATE_INFO, allocationSize = mr.size, memoryTypeIndex = mtype}
-	if r := vk.AllocateMemory(e.dev, &ai, nil, &e.dpb_mem); r != .SUCCESS do return false
-	if r := vk.BindImageMemory(e.dev, e.dpb_img, e.dpb_mem, 0); r != .SUCCESS do return false
-
+	if e.dpb_img, e.dpb_mem, vok = create_bound_image(e, &dpb_ci); !vok do return false
 	for i in 0..<2 {
-		dv := vk.ImageViewCreateInfo {
-			sType            = .IMAGE_VIEW_CREATE_INFO,
-			image            = e.dpb_img,
-			viewType         = .D2,
-			format           = .G8_B8R8_2PLANE_420_UNORM,
-			subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, baseArrayLayer = u32(i), layerCount = 1},
-		}
-		if r := vk.CreateImageView(e.dev, &dv, nil, &e.dpb_views[i]); r != .SUCCESS do return false
+		if e.dpb_views[i], vok = create_image_view(e, e.dpb_img, .G8_B8R8_2PLANE_420_UNORM, {.COLOR}, u32(i)); !vok do return false
 	}
 
 	// 3. Bitstream buffer (ENC_RING * 4 MiB host-visible cached sysmem -> 0 B VRAM!)
@@ -1180,33 +1115,12 @@ vk_enc_setup_pipeline :: proc(e: ^Vk_Encoder, width, height, refresh_hz: u32, qp
 
 	// 5b. Tiny 1x1 dummy cursor image so binding 3 is always valid even when cursor is off
 	dcur_ci := vk.ImageCreateInfo {
-		sType         = .IMAGE_CREATE_INFO,
-		imageType     = .D2,
-		format        = .R8G8B8A8_UNORM,
-		extent        = {1, 1, 1},
-		mipLevels     = 1,
-		arrayLayers   = 1,
-		samples       = {._1},
-		tiling        = .OPTIMAL,
-		usage         = {.SAMPLED},
-		sharingMode   = .EXCLUSIVE,
-		initialLayout = .UNDEFINED,
+		sType = .IMAGE_CREATE_INFO, imageType = .D2, format = .R8G8B8A8_UNORM, extent = {1, 1, 1},
+		mipLevels = 1, arrayLayers = 1, samples = {._1}, tiling = .OPTIMAL, usage = {.SAMPLED},
+		sharingMode = .EXCLUSIVE, initialLayout = .UNDEFINED,
 	}
-	if vk.CreateImage(e.dev, &dcur_ci, nil, &e.dummy_cur_img) != .SUCCESS do return false
-	vk.GetImageMemoryRequirements(e.dev, e.dummy_cur_img, &mr)
-	mtype, m_ok = find_mem_type(&e.mem_props, mr.memoryTypeBits, true)
-	if !m_ok do return false
-	ai = vk.MemoryAllocateInfo{sType = .MEMORY_ALLOCATE_INFO, allocationSize = mr.size, memoryTypeIndex = mtype}
-	if vk.AllocateMemory(e.dev, &ai, nil, &e.dummy_cur_mem) != .SUCCESS do return false
-	if vk.BindImageMemory(e.dev, e.dummy_cur_img, e.dummy_cur_mem, 0) != .SUCCESS do return false
-	dcur_vi := vk.ImageViewCreateInfo {
-		sType            = .IMAGE_VIEW_CREATE_INFO,
-		image            = e.dummy_cur_img,
-		viewType         = .D2,
-		format           = .R8G8B8A8_UNORM,
-		subresourceRange = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-	}
-	if vk.CreateImageView(e.dev, &dcur_vi, nil, &e.dummy_cur_view) != .SUCCESS do return false
+	if e.dummy_cur_img, e.dummy_cur_mem, vok = create_bound_image(e, &dcur_ci); !vok do return false
+	if e.dummy_cur_view, vok = create_image_view(e, e.dummy_cur_img, .R8G8B8A8_UNORM); !vok do return false
 
 	// 6. Compute Pipeline (BGRA + optional cursor -> NV12)
 	bindings := [4]vk.DescriptorSetLayoutBinding {
@@ -1293,19 +1207,7 @@ vk_enc_setup_pipeline :: proc(e: ^Vk_Encoder, width, height, refresh_hz: u32, qp
 		if r := vk.AllocateDescriptorSets(e.dev, &ds_ai, &sets[0]); r != .SUCCESS do return false
 		for ri in 0..<ENC_RING {
 			e.ring[ri].desc_set = sets[ri]
-			img_infos := [4]vk.DescriptorImageInfo {
-				{imageView = e.ring[ri].cap_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-				{imageView = e.ring[ri].nv12_y_view, imageLayout = .GENERAL},
-				{imageView = e.ring[ri].nv12_uv_view, imageLayout = .GENERAL},
-				{imageView = e.dummy_cur_view, imageLayout = .SHADER_READ_ONLY_OPTIMAL},
-			}
-			writes := [4]vk.WriteDescriptorSet {
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = sets[ri], dstBinding = 0, descriptorCount = 1, descriptorType = .SAMPLED_IMAGE, pImageInfo = &img_infos[0]},
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = sets[ri], dstBinding = 1, descriptorCount = 1, descriptorType = .STORAGE_IMAGE, pImageInfo = &img_infos[1]},
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = sets[ri], dstBinding = 2, descriptorCount = 1, descriptorType = .STORAGE_IMAGE, pImageInfo = &img_infos[2]},
-				{sType = .WRITE_DESCRIPTOR_SET, dstSet = sets[ri], dstBinding = 3, descriptorCount = 1, descriptorType = .SAMPLED_IMAGE, pImageInfo = &img_infos[3]},
-			}
-			vk.UpdateDescriptorSets(e.dev, 4, &writes[0], 0, nil)
+			write_compute_ds(e, sets[ri], e.ring[ri].cap_view, e.ring[ri].nv12_y_view, e.ring[ri].nv12_uv_view, e.dummy_cur_view)
 		}
 	}
 
@@ -1448,132 +1350,47 @@ record_compute_cmd :: proc(e: ^Vk_Encoder, cmd: vk.CommandBuffer, src_img: vk.Im
 	has_cur := cur.active && e.cur_img != 0 && cur.w > 0 && cur.h > 0
 	one_time := first_init || !e.dummy_cur_ready || has_cur
 	vk.ResetCommandBuffer(cmd, {})
-	bi := vk.CommandBufferBeginInfo {
-		sType = .COMMAND_BUFFER_BEGIN_INFO,
-		flags = one_time ? {.ONE_TIME_SUBMIT} : {},
-	}
+	bi := vk.CommandBufferBeginInfo{sType = .COMMAND_BUFFER_BEGIN_INFO, flags = one_time ? {.ONE_TIME_SUBMIT} : {}}
 	vk.BeginCommandBuffer(cmd, &bi)
 
-	pre_barriers: [4]vk.ImageMemoryBarrier
-	pre_barriers[0] = {
-		sType               = .IMAGE_MEMORY_BARRIER,
-		srcAccessMask       = {},
-		dstAccessMask       = {.SHADER_READ},
-		oldLayout           = .GENERAL,
-		newLayout           = .SHADER_READ_ONLY_OPTIMAL,
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_EXTERNAL,
-		dstQueueFamilyIndex = e.compute_family,
-		image               = src_img,
-		subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-	}
-	pre_barriers[1] = {
-		sType               = .IMAGE_MEMORY_BARRIER,
-		srcAccessMask       = {},
-		dstAccessMask       = {.SHADER_WRITE},
-		oldLayout           = first_init ? .UNDEFINED : .VIDEO_ENCODE_SRC_KHR,
-		newLayout           = .GENERAL,
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		image               = nv12_img,
-		subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-	}
+	pre: [4]vk.ImageMemoryBarrier
+	pre[0] = img_barrier(src_img, .GENERAL, .SHADER_READ_ONLY_OPTIMAL, {}, {.SHADER_READ}, vk.QUEUE_FAMILY_EXTERNAL, e.compute_family)
+	pre[1] = img_barrier(nv12_img, first_init ? .UNDEFINED : .VIDEO_ENCODE_SRC_KHR, .GENERAL, {}, {.SHADER_WRITE})
 	pre_n: u32 = 2
 	if !e.dummy_cur_ready {
-		pre_barriers[pre_n] = {
-			sType               = .IMAGE_MEMORY_BARRIER,
-			srcAccessMask       = {},
-			dstAccessMask       = {.SHADER_READ},
-			oldLayout           = .UNDEFINED,
-			newLayout           = .SHADER_READ_ONLY_OPTIMAL,
-			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-			image               = e.dummy_cur_img,
-			subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-		}
+		pre[pre_n] = img_barrier(e.dummy_cur_img, .UNDEFINED, .SHADER_READ_ONLY_OPTIMAL, {}, {.SHADER_READ})
 		pre_n += 1
 		e.dummy_cur_ready = true
 	}
 	src_stage := vk.PipelineStageFlags{.TOP_OF_PIPE}
 	if has_cur {
 		if e.cur_is_external {
-			pre_barriers[pre_n] = {
-				sType               = .IMAGE_MEMORY_BARRIER,
-				srcAccessMask       = {},
-				dstAccessMask       = {.SHADER_READ},
-				oldLayout           = .GENERAL,
-				newLayout           = .SHADER_READ_ONLY_OPTIMAL,
-				srcQueueFamilyIndex = vk.QUEUE_FAMILY_EXTERNAL,
-				dstQueueFamilyIndex = e.compute_family,
-				image               = e.cur_img,
-				subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-			}
+			pre[pre_n] = img_barrier(e.cur_img, .GENERAL, .SHADER_READ_ONLY_OPTIMAL, {}, {.SHADER_READ}, vk.QUEUE_FAMILY_EXTERNAL, e.compute_family)
 		} else {
-			pre_barriers[pre_n] = {
-				sType               = .IMAGE_MEMORY_BARRIER,
-				srcAccessMask       = {.HOST_WRITE},
-				dstAccessMask       = {.SHADER_READ},
-				oldLayout           = e.cur_inited ? .SHADER_READ_ONLY_OPTIMAL : .PREINITIALIZED,
-				newLayout           = .SHADER_READ_ONLY_OPTIMAL,
-				srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-				dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-				image               = e.cur_img,
-				subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-			}
+			pre[pre_n] = img_barrier(e.cur_img, e.cur_inited ? .SHADER_READ_ONLY_OPTIMAL : .PREINITIALIZED, .SHADER_READ_ONLY_OPTIMAL, {.HOST_WRITE}, {.SHADER_READ})
 			src_stage |= {.HOST}
 			e.cur_inited = true
 		}
 		pre_n += 1
 	}
-	vk.CmdPipelineBarrier(cmd, src_stage, {.COMPUTE_SHADER}, {}, 0, nil, 0, nil, pre_n, &pre_barriers[0])
+	vk.CmdPipelineBarrier(cmd, src_stage, {.COMPUTE_SHADER}, {}, 0, nil, 0, nil, pre_n, &pre[0])
 
 	vk.CmdBindPipeline(cmd, .COMPUTE, e.pipeline)
 	ds := src_ds
 	vk.CmdBindDescriptorSets(cmd, .COMPUTE, e.pipe_layout, 0, 1, &ds, 0, nil)
 	pc := [6]u32{e.width, e.height, transmute(u32)cur.x, transmute(u32)cur.y, has_cur ? cur.w : 0, has_cur ? cur.h : 0}
 	vk.CmdPushConstants(cmd, e.pipe_layout, {.COMPUTE}, 0, size_of(pc), &pc[0])
-	gx := ((e.width + 1) / 2 + 15) / 16
-	gy := ((e.height + 1) / 2 + 15) / 16
-	vk.CmdDispatch(cmd, gx, gy, 1)
+	vk.CmdDispatch(cmd, ((e.width + 1) / 2 + 15) / 16, ((e.height + 1) / 2 + 15) / 16, 1)
 
-	post_barriers: [3]vk.ImageMemoryBarrier
-	post_barriers[0] = {
-		sType               = .IMAGE_MEMORY_BARRIER,
-		srcAccessMask       = {.SHADER_READ},
-		dstAccessMask       = {},
-		oldLayout           = .SHADER_READ_ONLY_OPTIMAL,
-		newLayout           = .GENERAL,
-		srcQueueFamilyIndex = e.compute_family,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_EXTERNAL,
-		image               = src_img,
-		subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-	}
-	post_barriers[1] = {
-		sType               = .IMAGE_MEMORY_BARRIER,
-		srcAccessMask       = {.SHADER_WRITE},
-		dstAccessMask       = {},
-		oldLayout           = .GENERAL,
-		newLayout           = .VIDEO_ENCODE_SRC_KHR,
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-		image               = nv12_img,
-		subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-	}
+	post: [3]vk.ImageMemoryBarrier
+	post[0] = img_barrier(src_img, .SHADER_READ_ONLY_OPTIMAL, .GENERAL, {.SHADER_READ}, {}, e.compute_family, vk.QUEUE_FAMILY_EXTERNAL)
+	post[1] = img_barrier(nv12_img, .GENERAL, .VIDEO_ENCODE_SRC_KHR, {.SHADER_WRITE}, {})
 	post_n: u32 = 2
 	if has_cur && e.cur_is_external {
-		post_barriers[post_n] = {
-			sType               = .IMAGE_MEMORY_BARRIER,
-			srcAccessMask       = {.SHADER_READ},
-			dstAccessMask       = {},
-			oldLayout           = .SHADER_READ_ONLY_OPTIMAL,
-			newLayout           = .GENERAL,
-			srcQueueFamilyIndex = e.compute_family,
-			dstQueueFamilyIndex = vk.QUEUE_FAMILY_EXTERNAL,
-			image               = e.cur_img,
-			subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1},
-		}
+		post[post_n] = img_barrier(e.cur_img, .SHADER_READ_ONLY_OPTIMAL, .GENERAL, {.SHADER_READ}, {}, e.compute_family, vk.QUEUE_FAMILY_EXTERNAL)
 		post_n += 1
 	}
-	vk.CmdPipelineBarrier(cmd, {.COMPUTE_SHADER}, {.BOTTOM_OF_PIPE}, {}, 0, nil, 0, nil, post_n, &post_barriers[0])
+	vk.CmdPipelineBarrier(cmd, {.COMPUTE_SHADER}, {.BOTTOM_OF_PIPE}, {}, 0, nil, 0, nil, post_n, &post[0])
 	vk.EndCommandBuffer(cmd)
 }
 
@@ -1652,17 +1469,7 @@ vk_enc_encode_frame :: proc(e: ^Vk_Encoder, pts_ns: i64, out: ^mp4.Writer, kms_s
 	ref_slot := i32((e.frame_idx + 1) & 1)
 
 	if !e.dpb_inited[setup_slot] {
-		dpb_b := vk.ImageMemoryBarrier {
-			sType               = .IMAGE_MEMORY_BARRIER,
-			srcAccessMask       = {},
-			dstAccessMask       = {},
-			oldLayout           = .UNDEFINED,
-			newLayout           = .VIDEO_ENCODE_DPB_KHR,
-			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-			image               = e.dpb_img,
-			subresourceRange    = {aspectMask = {.COLOR}, levelCount = 1, baseArrayLayer = u32(setup_slot), layerCount = 1},
-		}
+		dpb_b := img_barrier(e.dpb_img, .UNDEFINED, .VIDEO_ENCODE_DPB_KHR, {}, {}, vk.QUEUE_FAMILY_IGNORED, vk.QUEUE_FAMILY_IGNORED, u32(setup_slot))
 		vk.CmdPipelineBarrier(rs.enc_cmd, {.TOP_OF_PIPE}, {.BOTTOM_OF_PIPE}, {}, 0, nil, 0, nil, 1, &dpb_b)
 		e.dpb_inited[setup_slot] = true
 	}
