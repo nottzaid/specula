@@ -411,7 +411,6 @@ dxgi_cap_acquire_into :: proc(c: ^DXGI_Cap, slot: int, allow_initial: bool, want
 }
 
 run_capture_loop :: proc(cfg: ^Config) -> bool {
-	lower_process_priority()
 	win32.SetConsoleCtrlHandler(ctrl_handler, true)
 
 	mon_idx := 0
@@ -446,6 +445,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 		mp4.close(&w)
 		return false
 	}
+	lower_process_priority()
 
 	vram_b, sys_b := vk_enc_get_budget(&enc)
 	if cfg.stats {
