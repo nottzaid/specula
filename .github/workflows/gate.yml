@@ -1,0 +1,41 @@
+name: Slop Prevention Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install toolchain (Odin, glslc, mingw-w64, Vulkan)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends glslc gcc-mingw-w64-x86-64-posix libvulkan-dev
+          sudo mkdir -p /opt/odin
+          curl -fsSL https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-amd64-dev-2026-12.tar.gz \
+            | sudo tar -xz --strip-components=1 -C /opt/odin
+          echo "/opt/odin" >> "$GITHUB_PATH"
+
+      - name: Build Linux, Windows, and Gate
+        run: |
+          ./build.sh linux
+          ./build.sh win
+          ./build.sh gate
+
+      - name: Run Slop Prevention Gate
+        run: ./specula-gate --ci
+
+      - name: Check monotone budget ratchet
+        if: github.event_name == 'pull_request'
+        run: |
+          if git show origin/main:budgets.json > /tmp/base_budgets.json 2>/dev/null; then
+            ./specula-gate --check-monotone /tmp/base_budgets.json
+          fi

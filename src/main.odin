@@ -72,9 +72,7 @@ main :: proc() {
 			fmt.println("      --qp <1..51>        H.264 constant QP (default: 16)")
 			fmt.println("      --duration <sec>    stop automatically after <sec> seconds")
 			fmt.println("      --fps <n>           cap recording framerate")
-			when ODIN_OS == .Linux {
-				fmt.println("      --cursor            paint cursor (uses Wayland capture)")
-			}
+			fmt.println("      --cursor            composite hardware cursor")
 			fmt.println("  -h, --help              show this help")
 			return
 		case "-o", "--output":

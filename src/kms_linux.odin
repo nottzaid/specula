@@ -26,6 +26,7 @@ import "core:sys/linux"
 @(private = "file") DRM_MODE_OBJECT_PLANE           :: u32(0xeeeeeeee)
 @(private = "file") DRM_MODE_CONNECTED              :: u32(1)
 @(private = "file") DRM_PLANE_TYPE_PRIMARY          :: u64(1)
+@(private = "file") DRM_PLANE_TYPE_CURSOR           :: u64(2)
 @(private = "file") DRM_MODE_FB_MODIFIERS           :: u32(2)
 @(private = "file") DRM_CLOEXEC                     :: u32(0x80000)
 
@@ -203,15 +204,26 @@ DRM_Wait_VBlank :: struct {
 #assert(size_of(DRM_Wait_VBlank) == 24)
 
 KMS_Cap :: struct {
-	fd:         linux.Fd,
-	crtc_id:    u32,
-	crtc_idx:   u32,
-	plane_id:   u32,
-	width:      u32,
-	height:     u32,
-	refresh_hz: u32,
-	drm_fmt:    u32,
-	modifier:   u64,
+	fd:              linux.Fd,
+	crtc_id:         u32,
+	crtc_idx:        u32,
+	plane_id:        u32,
+	cursor_plane_id: u32,
+	cur_prop_x:      u32,
+	cur_prop_y:      u32,
+	cur_prop_w:      u32,
+	cur_prop_h:      u32,
+	width:           u32,
+	height:          u32,
+	refresh_hz:      u32,
+	drm_fmt:         u32,
+	modifier:        u64,
+}
+
+KMS_Cursor_State :: struct {
+	fb_id: u32,
+	x, y:  i32,
+	w, h:  u32,
 }
 
 KMS_FB_Export :: struct {
@@ -259,7 +271,7 @@ drm_conn_type_name :: proc(ctype: u32) -> string {
 }
 
 @(private = "file")
-drm_plane_is_primary :: proc(fd: linux.Fd, plane_id: u32) -> bool {
+drm_inspect_plane :: proc(fd: linux.Fd, plane_id: u32) -> (ptype: u64, px, py, pw, ph: u32, ok: bool) {
 	props_id: [64]u32
 	props_val: [64]u64
 	op := DRM_Mode_Obj_Get_Properties {
@@ -269,38 +281,45 @@ drm_plane_is_primary :: proc(fd: linux.Fd, plane_id: u32) -> bool {
 		prop_values_ptr = u64(uintptr(&props_val[0])),
 		count_props     = len(props_id),
 	}
-	if drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != .NONE do return false
+	if drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != .NONE do return
 	n := min(int(op.count_props), len(props_id))
 	for j in 0 ..< n {
 		pr := DRM_Mode_Get_Property{prop_id = props_id[j]}
 		if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &pr) != .NONE do continue
-		name := strings.truncate_to_byte(string(pr.name[:]), 0)
-		if name == "type" && props_val[j] == DRM_PLANE_TYPE_PRIMARY {
-			return true
+		switch strings.truncate_to_byte(string(pr.name[:]), 0) {
+		case "type":   ptype = props_val[j]; ok = true
+		case "CRTC_X": px = props_id[j]
+		case "CRTC_Y": py = props_id[j]
+		case "CRTC_W": pw = props_id[j]
+		case "CRTC_H": ph = props_id[j]
 		}
 	}
-	return false
+	return
 }
 
 @(private = "file")
-drm_discover_primary_plane :: proc(fd: linux.Fd, crtc_id, crtc_idx: u32) -> u32 {
+drm_discover_planes :: proc(fd: linux.Fd, crtc_id, crtc_idx: u32) -> (primary, cursor, cx, cy, cw, ch: u32) {
 	planes: [64]u32
 	pres := DRM_Mode_Get_Plane_Res {
 		plane_id_ptr = u64(uintptr(&planes[0])),
 		count_planes = len(planes),
 	}
-	if drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != .NONE do return 0
+	if drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != .NONE do return
 	n := min(int(pres.count_planes), len(planes))
 	crtc_bit := u32(1) << crtc_idx
 	for i in 0 ..< n {
 		p := DRM_Mode_Get_Plane{plane_id = planes[i]}
 		if drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &p) != .NONE do continue
-		eligible := (p.possible_crtcs & crtc_bit) != 0 && (p.crtc_id == crtc_id || p.crtc_id == 0)
-		if eligible && drm_plane_is_primary(fd, p.plane_id) {
-			return p.plane_id
+		if (p.possible_crtcs & crtc_bit) == 0 || (p.crtc_id != crtc_id && p.crtc_id != 0) do continue
+		ptype, px, py, pw, ph, ok := drm_inspect_plane(fd, p.plane_id)
+		if !ok do continue
+		if ptype == DRM_PLANE_TYPE_PRIMARY && primary == 0 {
+			primary = p.plane_id
+		} else if ptype == DRM_PLANE_TYPE_CURSOR && cursor == 0 {
+			cursor, cx, cy, cw, ch = p.plane_id, px, py, pw, ph
 		}
 	}
-	return 0
+	return
 }
 
 @(private = "file")
@@ -363,15 +382,20 @@ kms_cap_open :: proc(want_output: string) -> (cap: KMS_Cap, needs_cap_sys_admin:
 			continue
 		}
 
-		plane_id := drm_discover_primary_plane(fd, crtc_id, crtc_idx)
+		plane_id, cur_plane_id, cx, cy, cw, ch := drm_discover_planes(fd, crtc_id, crtc_idx)
 		cap = KMS_Cap {
-			fd         = fd,
-			crtc_id    = crtc_id,
-			crtc_idx   = crtc_idx,
-			plane_id   = plane_id,
-			width      = w,
-			height     = h,
-			refresh_hz = hz,
+			fd              = fd,
+			crtc_id         = crtc_id,
+			crtc_idx        = crtc_idx,
+			plane_id        = plane_id,
+			cursor_plane_id = cur_plane_id,
+			cur_prop_x      = cx,
+			cur_prop_y      = cy,
+			cur_prop_w      = cw,
+			cur_prop_h      = ch,
+			width           = w,
+			height          = h,
+			refresh_hz      = hz,
 		}
 
 		fb_id := kms_cap_current_fb_id(&cap)
@@ -419,6 +443,35 @@ kms_cap_current_fb_id :: proc(c: ^KMS_Cap) -> u32 {
 		}
 	}
 	return 0
+}
+
+kms_cap_cursor_state :: proc(c: ^KMS_Cap) -> KMS_Cursor_State {
+	if c.cursor_plane_id == 0 do return {}
+	plane := DRM_Mode_Get_Plane{plane_id = c.cursor_plane_id}
+	if drm_ioctl(c.fd, DRM_IOCTL_MODE_GETPLANE, &plane) != .NONE || plane.fb_id == 0 || plane.crtc_id != c.crtc_id {
+		return {}
+	}
+	props_id: [64]u32
+	props_val: [64]u64
+	op := DRM_Mode_Obj_Get_Properties {
+		obj_id          = c.cursor_plane_id,
+		obj_type        = DRM_MODE_OBJECT_PLANE,
+		props_ptr       = u64(uintptr(&props_id[0])),
+		prop_values_ptr = u64(uintptr(&props_val[0])),
+		count_props     = len(props_id),
+	}
+	if drm_ioctl(c.fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != .NONE do return {}
+	st := KMS_Cursor_State{fb_id = plane.fb_id}
+	n := min(int(op.count_props), len(props_id))
+	for j in 0 ..< n {
+		switch props_id[j] {
+		case c.cur_prop_x: st.x = i32(i64(props_val[j]))
+		case c.cur_prop_y: st.y = i32(i64(props_val[j]))
+		case c.cur_prop_w: st.w = u32(props_val[j])
+		case c.cur_prop_h: st.h = u32(props_val[j])
+		}
+	}
+	return st
 }
 
 kms_cap_export_fb :: proc(cap: ^KMS_Cap, fb_id: u32) -> (exp: KMS_FB_Export, ok: bool) {

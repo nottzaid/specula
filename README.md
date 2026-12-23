@@ -12,7 +12,7 @@ specula out.mp4                 # record to a specific file
 specula ~/Videos/               # save a timestamped file in a directory
 specula -m HDMI-A-1 --qp 14     # pick a monitor (index on Windows) and quality (1..51)
 specula --duration 30 --fps 60  # stop after 30s, cap at 60 fps
-specula --cursor out.mp4        # show cursor on Linux (uses Wayland)
+specula --cursor out.mp4        # include mouse cursor
 ```
 
 Press `Ctrl+C` to stop.
@@ -25,6 +25,7 @@ Requires a GPU with Vulkan H.264 encode (`VK_KHR_video_encode_h264`), Odin, and 
 ./build.sh          # build ./specula
 ./build.sh install  # install to ~/.local/bin/specula
 ./build.sh win      # cross-compile ./specula.exe
+./build.sh gate     # build ./specula-gate and verify binary/muxer/slop budgets
 ```
 
 On Windows, compile the shader and run `odin build src -out:specula.exe -o:speed` directly.
