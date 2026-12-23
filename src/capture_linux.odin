@@ -125,6 +125,7 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: ^KMS_Cap, sfd: c.int) -> bool {
 		mp4.close(&w)
 		return false
 	}
+	lower_process_priority()
 
 	vram_b, sys_b := vk_enc_get_budget(&enc)
 	if cfg.stats {
@@ -196,8 +197,6 @@ run_kms_capture_loop :: proc(cfg: ^Config, kms: ^KMS_Cap, sfd: c.int) -> bool {
 }
 
 run_capture_loop :: proc(cfg: ^Config) -> bool {
-	lower_process_priority()
-
 	// Set up signalfd for SIGINT/SIGTERM stop
 	mask: Sig_Set
 	sigemptyset(&mask)
@@ -249,6 +248,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 		mp4.close(&w)
 		return false
 	}
+	lower_process_priority()
 
 	vram_b, sys_b := vk_enc_get_budget(&enc)
 	if cfg.stats {

@@ -283,19 +283,6 @@ find_queue_families :: proc(pd: vk.PhysicalDevice) -> (enc_fam, comp_fam: u32, o
 	return u32(ef), u32(cf), true
 }
 
-@(private = "file")
-device_has_extension :: proc(pd: vk.PhysicalDevice, want: cstring) -> bool {
-	cnt: u32 = 0
-	if vk.EnumerateDeviceExtensionProperties(pd, nil, &cnt, nil) != .SUCCESS || cnt == 0 do return false
-	props := make([]vk.ExtensionProperties, cnt)
-	defer delete(props)
-	if vk.EnumerateDeviceExtensionProperties(pd, nil, &cnt, raw_data(props)) != .SUCCESS do return false
-	for &ep in props {
-		if cstring(&ep.extensionName[0]) == want do return true
-	}
-	return false
-}
-
 vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 	gipa := load_vk_get_instance_proc_addr()
 	if gipa == nil do return false
@@ -348,7 +335,6 @@ vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 	}
 
 	vk.GetPhysicalDeviceMemoryProperties(e.phys_dev, &e.mem_props)
-	has_global_prio := device_has_extension(e.phys_dev, "VK_KHR_global_priority")
 
 	low_prio := vk.DeviceQueueGlobalPriorityCreateInfoKHR {
 		sType          = .DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
@@ -356,53 +342,38 @@ vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 	}
 	prio: f32 = 0.0
 	qcis := [2]vk.DeviceQueueCreateInfo {
-		{
-			sType            = .DEVICE_QUEUE_CREATE_INFO,
-			pNext            = has_global_prio ? &low_prio : nil,
-			queueFamilyIndex = e.encode_family,
-			queueCount       = 1,
-			pQueuePriorities = &prio,
-		},
-		{
-			sType            = .DEVICE_QUEUE_CREATE_INFO,
-			pNext            = has_global_prio ? &low_prio : nil,
-			queueFamilyIndex = e.compute_family,
-			queueCount       = 1,
-			pQueuePriorities = &prio,
-		},
+		{sType = .DEVICE_QUEUE_CREATE_INFO, pNext = &low_prio, queueFamilyIndex = e.encode_family,  queueCount = 1, pQueuePriorities = &prio},
+		{sType = .DEVICE_QUEUE_CREATE_INFO, pNext = &low_prio, queueFamilyIndex = e.compute_family, queueCount = 1, pQueuePriorities = &prio},
 	}
 	qcnt: u32 = e.encode_family == e.compute_family ? 1 : 2
 
-	exts := make([dynamic]cstring, 0, 8)
-	defer delete(exts)
-	append(&exts, "VK_KHR_video_queue", "VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264")
 	when ODIN_OS == .Linux {
-		append(&exts, "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier")
+		exts := [7]cstring{
+			"VK_KHR_video_queue", "VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264",
+			"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
+			"VK_KHR_global_priority",
+		}
 	} else when ODIN_OS == .Windows {
-		append(&exts, "VK_KHR_external_memory_win32")
+		exts := [5]cstring{
+			"VK_KHR_video_queue", "VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264",
+			"VK_KHR_external_memory_win32",
+			"VK_KHR_global_priority",
+		}
 	}
-	base_ext_cnt := u32(len(exts))
-	if has_global_prio {
-		append(&exts, "VK_KHR_global_priority")
-	}
-
 	dci := vk.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
 		queueCreateInfoCount    = qcnt,
 		pQueueCreateInfos       = &qcis[0],
 		enabledExtensionCount   = u32(len(exts)),
-		ppEnabledExtensionNames = raw_data(exts),
+		ppEnabledExtensionNames = &exts[0],
 	}
 	if r := vk.CreateDevice(e.phys_dev, &dci, nil, &e.dev); r != .SUCCESS {
-		if has_global_prio {
-			// Graceful fallback if driver rejects LOW global priority on one of the queue families
-			qcis[0].pNext = nil
-			qcis[1].pNext = nil
-			dci.enabledExtensionCount = base_ext_cnt
-			r = vk.CreateDevice(e.phys_dev, &dci, nil, &e.dev)
-		}
-		if r != .SUCCESS {
-			fmt.eprintfln("specula: vkCreateDevice failed: %v", r)
+		// Graceful fallback if driver lacks VK_KHR_global_priority or rejects LOW priority
+		qcis[0].pNext = nil
+		qcis[1].pNext = nil
+		dci.enabledExtensionCount = u32(len(exts) - 1)
+		if r2 := vk.CreateDevice(e.phys_dev, &dci, nil, &e.dev); r2 != .SUCCESS {
+			fmt.eprintfln("specula: vkCreateDevice failed: %v", r2)
 			return false
 		}
 	}
