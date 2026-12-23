@@ -102,7 +102,7 @@ WL_Cap :: struct {
 
 	src_id:         u32,
 	sess_id:        u32,
-	buf_id:         u32,
+	buf_ids:        [ENC_RING]u32,
 	cur_frame_id:   u32,
 
 	width:          u32,
@@ -510,7 +510,7 @@ wl_cap_open :: proc(cap: ^WL_Cap, output_name: string, paint_cursor: bool) -> bo
 	return true
 }
 
-wl_cap_attach_dmabuf :: proc(cap: ^WL_Cap, dmabuf_fd: c.int, stride, offset: u32, mod: u64) -> bool {
+wl_cap_attach_dmabuf :: proc(cap: ^WL_Cap, slot: int, dmabuf_fd: c.int, stride, offset: u32, mod: u64) -> bool {
 	defer linux.close(linux.Fd(dmabuf_fd))
 
 	params_id := wl_alloc_id(cap)
@@ -527,15 +527,15 @@ wl_cap_attach_dmabuf :: proc(cap: ^WL_Cap, dmabuf_fd: c.int, stride, offset: u32
 	wl_put_u32(add_buf[:], &pos, u32(mod & 0xffffffff))
 	if !wl_send_raw(cap, add_buf[:pos], i32(dmabuf_fd)) do return false
 
-	cap.buf_id = wl_alloc_id(cap)
-	if !wl_send_u32s(cap, params_id, BUF_PARAMS_CREATE_IMMED, cap.buf_id, cap.width, cap.height, cap.drm_fmt, 0) {
+	cap.buf_ids[slot] = wl_alloc_id(cap)
+	if !wl_send_u32s(cap, params_id, BUF_PARAMS_CREATE_IMMED, cap.buf_ids[slot], cap.width, cap.height, cap.drm_fmt, 0) {
 		return false
 	}
 	wl_send_u32s(cap, params_id, BUF_PARAMS_DESTROY)
 	return wl_roundtrip(cap)
 }
 
-wl_cap_request_frame :: proc(cap: ^WL_Cap) -> bool {
+wl_cap_request_frame :: proc(cap: ^WL_Cap, slot: int) -> bool {
 	buf: [128]u8
 	pos := 0
 	if cap.cur_frame_id != 0 {
@@ -552,7 +552,7 @@ wl_cap_request_frame :: proc(cap: ^WL_Cap) -> bool {
 	wl_put_u32(buf[:], &pos, fid)
 
 	wl_put_hdr(buf[:], &pos, fid, CAP_FRAME_ATTACH_BUFFER, 12)
-	wl_put_u32(buf[:], &pos, cap.buf_id)
+	wl_put_u32(buf[:], &pos, cap.buf_ids[slot])
 
 	wl_put_hdr(buf[:], &pos, fid, CAP_FRAME_DAMAGE_BUFFER, 24)
 	wl_put_u32(buf[:], &pos, 0)
@@ -594,7 +594,7 @@ wl_cap_wait_event :: proc(cap: ^WL_Cap, sfd: c.int, now, end_ns: i64) -> (st: in
 wl_cap_close :: proc(cap: ^WL_Cap) {
 	if cap.fd < 0 do return
 	if cap.cur_frame_id != 0 do wl_send_u32s(cap, cap.cur_frame_id, CAP_FRAME_DESTROY)
-	if cap.buf_id != 0 do wl_send_u32s(cap, cap.buf_id, WL_BUFFER_DESTROY)
+	for id in cap.buf_ids do if id != 0 do wl_send_u32s(cap, id, WL_BUFFER_DESTROY)
 	if cap.sess_id != 0 do wl_send_u32s(cap, cap.sess_id, CAP_SESS_DESTROY)
 	if cap.src_id != 0 do wl_send_u32s(cap, cap.src_id, CAP_SRC_DESTROY)
 	linux.close(cap.fd)

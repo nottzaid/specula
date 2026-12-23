@@ -25,10 +25,18 @@ DXGI_Cap :: struct {
 	luid:           [8]u8,
 	has_luid:       bool,
 	is_nt_handle:   bool,
-	width:          u32,
-	height:         u32,
-	refresh_hz:     u32,
-	co_inited:      bool,
+	width:           u32,
+	height:          u32,
+	refresh_hz:      u32,
+	co_inited:       bool,
+	cur_x, cur_y:    i32,
+	cur_w, cur_h:    u32,
+	cur_visible:     bool,
+	cur_dirty:       bool,
+	cur_rgba:        [dynamic]u8,
+	shape_buf:       [dynamic]u8,
+	last_frame_slot: int,
+	has_frame:       bool,
 }
 
 @(private = "file")
@@ -114,6 +122,8 @@ dxgi_cap_close :: proc(c: ^DXGI_Cap) {
 	if c.dev != nil do c.dev->Release()
 	if c.adapter != nil do c.adapter->Release()
 	if c.factory != nil do c.factory->Release()
+	delete(c.cur_rgba)
+	delete(c.shape_buf)
 	if c.co_inited do win32.CoUninitialize()
 }
 
@@ -272,10 +282,46 @@ dxgi_cap_open :: proc(c: ^DXGI_Cap, mon_idx: int) -> bool {
 	return true
 }
 
-// Acquire next DXGI frame and copy it GPU-to-GPU into shared_tex[slot].
-// Returns: 1=captured new frame, 0=timeout/cursor-only (no pixel change), -1=fatal error.
 @(private = "file")
-dxgi_cap_acquire_into :: proc(c: ^DXGI_Cap, slot: int, allow_initial: bool, timeout_ms: u32) -> int {
+dxgi_convert_pointer_shape :: proc(c: ^DXGI_Cap, info: dxgi.OUTDUPL_POINTER_SHAPE_INFO, src: []u8) {
+	w := info.Width
+	h := info.Type == .MONOCHROME ? info.Height / 2 : info.Height
+	if w == 0 || h == 0 do return
+	resize(&c.cur_rgba, int(w * h * 4))
+	dst := mem.slice_data_cast([][4]u8, c.cur_rgba[:])
+	pitch := int(info.Pitch)
+	xor_off := int(h) * pitch
+
+	for y in 0..<int(h) {
+		for x in 0..<int(w) {
+			di := y * int(w) + x
+			if info.Type == .MONOCHROME {
+				ai := y * pitch + (x >> 3)
+				if xor_off + ai >= len(src) do continue
+				bit := u8(0x80 >> u32(x & 7))
+				and_b := (src[ai] & bit) != 0
+				xor_b := (src[xor_off + ai] & bit) != 0
+				dst[di] = and_b && !xor_b ? {0, 0, 0, 0} : (!and_b && !xor_b ? {0, 0, 0, 255} : {255, 255, 255, 255})
+				continue
+			}
+			si := y * pitch + x * 4
+			if si + 3 >= len(src) do continue
+			b, g, r, a := src[si + 0], src[si + 1], src[si + 2], src[si + 3]
+			if info.Type == .COLOR {
+				av := u32(a)
+				dst[di] = {u8((u32(r) * av + 127) / 255), u8((u32(g) * av + 127) / 255), u8((u32(b) * av + 127) / 255), a}
+			} else {
+				dst[di] = (a == 0 || (r | g | b) != 0) ? {r, g, b, 255} : {0, 0, 0, 0}
+			}
+		}
+	}
+	c.cur_w, c.cur_h, c.cur_dirty = w, h, true
+}
+
+// Acquire next DXGI frame and copy it GPU-to-GPU into shared_tex[slot].
+// Returns: 1=captured new frame (or cursor update when want_cursor), 0=timeout/no change, -1=fatal error.
+@(private = "file")
+dxgi_cap_acquire_into :: proc(c: ^DXGI_Cap, slot: int, allow_initial: bool, want_cursor: bool, timeout_ms: u32) -> int {
 	fi: dxgi.OUTDUPL_FRAME_INFO
 	res: ^dxgi.IResource
 
@@ -293,11 +339,46 @@ dxgi_cap_acquire_into :: proc(c: ^DXGI_Cap, slot: int, allow_initial: bool, time
 	}
 	if win32.FAILED(hr) do return -1
 
-	// Skip pure cursor-only wakeups when no framebuffer pixels changed (0% GPU/NVENC on idle!)
+	cur_changed := false
+	if want_cursor {
+		if fi.LastMouseUpdateTime != 0 {
+			vis := bool(fi.PointerPosition.Visible)
+			nx := i32(fi.PointerPosition.Position.x)
+			ny := i32(fi.PointerPosition.Position.y)
+			if vis != c.cur_visible || (vis && (nx != c.cur_x || ny != c.cur_y)) {
+				cur_changed = true
+			}
+			c.cur_visible = vis
+			c.cur_x = nx
+			c.cur_y = ny
+		}
+		if fi.PointerShapeBufferSize > 0 {
+			resize(&c.shape_buf, int(fi.PointerShapeBufferSize))
+			req: u32 = 0
+			sinfo: dxgi.OUTDUPL_POINTER_SHAPE_INFO
+			if win32.SUCCEEDED(c.dupl->GetFramePointerShape(fi.PointerShapeBufferSize, raw_data(c.shape_buf), &req, &sinfo)) && req > 0 {
+				dxgi_convert_pointer_shape(c, sinfo, c.shape_buf[:req])
+				cur_changed = true
+			}
+		}
+	}
+
+	// Skip pure cursor-only wakeups unless --cursor is active and cursor state changed
 	if fi.LastPresentTime == 0 && !allow_initial {
 		if res != nil do res->Release()
 		c.dupl->ReleaseFrame()
-		return 0
+		if !want_cursor || !cur_changed || !c.has_frame do return 0
+		if slot != c.last_frame_slot {
+			c.ctx->CopyResource(c.shared_tex[slot], c.shared_tex[c.last_frame_slot])
+			c.ctx->End(c.copy_ev[slot])
+			c.ctx->Flush()
+			done: win32.BOOL
+			for c.ctx->GetData(c.copy_ev[slot], &done, size_of(done), {}) == win32.S_FALSE {
+				win32.SwitchToThread()
+			}
+			c.last_frame_slot = slot
+		}
+		return 1
 	}
 
 	ok := false
@@ -324,6 +405,8 @@ dxgi_cap_acquire_into :: proc(c: ^DXGI_Cap, slot: int, allow_initial: bool, time
 	for c.ctx->GetData(c.copy_ev[slot], &done, size_of(done), {}) == win32.S_FALSE {
 		win32.SwitchToThread()
 	}
+	c.has_frame = true
+	c.last_frame_slot = slot
 	return 1
 }
 
@@ -386,7 +469,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 		ri, ready_ok := vk_enc_wait_next_slot(&enc)
 		if !ready_ok do break
 
-		st := dxgi_cap_acquire_into(&cap, int(ri), enc.frame_idx == 0, 100)
+		st := dxgi_cap_acquire_into(&cap, int(ri), enc.frame_idx == 0, cfg.cursor, 100)
 		if st == 0 do continue
 		if st < 0 {
 			fmt.eprintln("specula: DXGI capture error")
@@ -398,7 +481,19 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 			continue
 		}
 
-		if !vk_enc_encode_frame(&enc, pts_ns, &w, nil, nil, -1) {
+		if cfg.cursor && cap.cur_dirty && cap.cur_w > 0 && cap.cur_h > 0 {
+			vk_enc_upload_cursor_rgba(&enc, cap.cur_w, cap.cur_h, cap.cur_rgba[:])
+			cap.cur_dirty = false
+		}
+		cur := Cursor_Overlay {
+			x      = cap.cur_x,
+			y      = cap.cur_y,
+			w      = cap.cur_w,
+			h      = cap.cur_h,
+			active = cfg.cursor && cap.cur_visible && cap.cur_w > 0 && cap.cur_h > 0,
+		}
+
+		if !vk_enc_encode_frame(&enc, pts_ns, &w, -1, cur) {
 			fmt.eprintln("specula: encode frame failed")
 			break
 		}

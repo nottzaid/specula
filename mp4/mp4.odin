@@ -181,24 +181,18 @@ open :: proc(w: ^Writer, path: string, width, height: u32) -> bool {
 	return true
 }
 
-// Fast search for Annex-B start code (00 00 01 or 00 00 00 01) with zero CRT dependency.
+// Fast SIMD-backed search for Annex-B start code (00 00 01 or 00 00 00 01).
+// Searching for 0x01 instead of 0x00 avoids false hits on zero-heavy bitstreams/padding.
 @(private = "file")
 find_start_code :: proc(data: []u8, from: int) -> (pos: int, sc_len: int) {
 	n := len(data)
-	i := from
-	for i + 3 <= n {
-		rel := bytes.index_byte(data[i : n - 2], 0)
-		if rel < 0 {
-			return n, 0
-		}
-		idx := i + rel
-		if data[idx+1] == 0 {
-			if data[idx+2] == 1 {
-				return idx, 3
-			}
-			if idx + 4 <= n && data[idx+2] == 0 && data[idx+3] == 1 {
-				return idx, 4
-			}
+	for i := from; i + 2 < n; {
+		rel := bytes.index_byte(data[i + 2 : n], 1)
+		if rel < 0 do return n, 0
+		idx := i + 2 + rel
+		if data[idx - 1] == 0 && data[idx - 2] == 0 {
+			if idx >= from + 3 && data[idx - 3] == 0 do return idx - 3, 4
+			return idx - 2, 3
 		}
 		i = idx + 1
 	}
