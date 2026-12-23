@@ -118,6 +118,9 @@ Vk_Encoder :: struct {
 	cur_inited:      bool,
 	cur_is_external: bool,
 
+	// Windows D3D11.5 ID3D11Fence <-> Vulkan timeline semaphore (0us CPU sync!)
+	win_sync_sem:    vk.Semaphore,
+
 	// DRM/KMS direct-scanout imported DMA-BUF ring cache (0 B capture VRAM!)
 	kms_mode:        bool,
 	kms_slots:       [KMS_CACHE_SLOTS]KMS_Imported_Slot,
@@ -354,14 +357,19 @@ vk_enc_init_device :: proc(e: ^Vk_Encoder, want_luid: ^[8]u8 = nil) -> bool {
 			"VK_KHR_global_priority",
 		}
 	} else when ODIN_OS == .Windows {
-		exts := [5]cstring{
+		exts := [6]cstring{
 			"VK_KHR_video_queue", "VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264",
-			"VK_KHR_external_memory_win32",
+			"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32",
 			"VK_KHR_global_priority",
 		}
 	}
+	vk12_feats := vk.PhysicalDeviceVulkan12Features {
+		sType             = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+		timelineSemaphore = true,
+	}
 	dci := vk.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
+		pNext                   = ODIN_OS == .Windows ? &vk12_feats : nil,
 		queueCreateInfoCount    = qcnt,
 		pQueueCreateInfos       = &qcis[0],
 		enabledExtensionCount   = u32(len(exts)),
@@ -650,72 +658,67 @@ when ODIN_OS == .Linux {
 		return -1
 	}
 } else when ODIN_OS == .Windows {
-	// Zero-copy import of ENC_RING shared D3D11 DXGI capture textures into Vulkan!
-	vk_enc_import_win32_slots :: proc(e: ^Vk_Encoder, width, height: u32, handles: [ENC_RING]rawptr, is_nt: bool) -> bool {
+	// Zero-copy import of 1 shared D3D11 DXGI texture + 1 ID3D11Fence timeline semaphore (0us CPU sync, -8 MiB VRAM!).
+	vk_enc_import_win32 :: proc(e: ^Vk_Encoder, width, height: u32, tex_handle: rawptr, is_nt: bool, fence_handle: rawptr) -> bool {
 		htype: vk.ExternalMemoryHandleTypeFlags = is_nt ? {.D3D11_TEXTURE} : {.D3D11_TEXTURE_KMT}
-		for ri in 0..<ENC_RING {
-			rs := &e.ring[ri]
-			ext_ci := vk.ExternalMemoryImageCreateInfo {
-				sType       = .EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-				handleTypes = htype,
-			}
-			ci := vk.ImageCreateInfo {
-				sType         = .IMAGE_CREATE_INFO,
-				pNext         = &ext_ci,
-				imageType     = .D2,
-				format        = .B8G8R8A8_UNORM,
-				extent        = {width, height, 1},
-				mipLevels     = 1,
-				arrayLayers   = 1,
-				samples       = {._1},
-				tiling        = .OPTIMAL,
-				usage         = {.SAMPLED},
-				sharingMode   = .EXCLUSIVE,
-				initialLayout = .UNDEFINED,
-			}
-			if r := vk.CreateImage(e.dev, &ci, nil, &rs.cap_img); r != .SUCCESS {
-				fmt.eprintfln("specula: CreateImage(win_cap[%d]) failed: %v", ri, r)
-				return false
-			}
+		ext_ci := vk.ExternalMemoryImageCreateInfo{sType = .EXTERNAL_MEMORY_IMAGE_CREATE_INFO, handleTypes = htype}
+		ci := vk.ImageCreateInfo {
+			sType = .IMAGE_CREATE_INFO, pNext = &ext_ci, imageType = .D2, format = .B8G8R8A8_UNORM,
+			extent = {width, height, 1}, mipLevels = 1, arrayLayers = 1, samples = {._1},
+			tiling = .OPTIMAL, usage = {.SAMPLED}, sharingMode = .EXCLUSIVE, initialLayout = .UNDEFINED,
+		}
+		rs0 := &e.ring[0]
+		if r := vk.CreateImage(e.dev, &ci, nil, &rs0.cap_img); r != .SUCCESS {
+			fmt.eprintfln("specula: CreateImage(win_cap) failed: %v", r)
+			return false
+		}
+		hprops := vk.MemoryWin32HandlePropertiesKHR{sType = .MEMORY_WIN32_HANDLE_PROPERTIES_KHR}
+		if r := vk.GetMemoryWin32HandlePropertiesKHR(e.dev, htype, vk.HANDLE(tex_handle), &hprops); r != .SUCCESS {
+			fmt.eprintfln("specula: GetMemoryWin32HandlePropertiesKHR failed: %v", r)
+			return false
+		}
+		mr: vk.MemoryRequirements
+		vk.GetImageMemoryRequirements(e.dev, rs0.cap_img, &mr)
+		mt, mok := find_mem_type(&e.mem_props, mr.memoryTypeBits & hprops.memoryTypeBits, true)
+		if !mok {
+			fmt.eprintln("specula: no matching memory type for Win32 shared texture")
+			return false
+		}
+		ded := vk.MemoryDedicatedAllocateInfo{sType = .MEMORY_DEDICATED_ALLOCATE_INFO, image = rs0.cap_img}
+		imp := vk.ImportMemoryWin32HandleInfoKHR{sType = .IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, pNext = &ded, handleType = htype, handle = vk.HANDLE(tex_handle)}
+		ai := vk.MemoryAllocateInfo{sType = .MEMORY_ALLOCATE_INFO, pNext = &imp, allocationSize = mr.size, memoryTypeIndex = mt}
+		if r := vk.AllocateMemory(e.dev, &ai, nil, &rs0.cap_mem); r != .SUCCESS {
+			fmt.eprintfln("specula: AllocateMemory(win_cap) failed: %v", r)
+			return false
+		}
+		if r := vk.BindImageMemory(e.dev, rs0.cap_img, rs0.cap_mem, 0); r != .SUCCESS {
+			fmt.eprintfln("specula: BindImageMemory(win_cap) failed: %v", r)
+			return false
+		}
+		vok: bool
+		if rs0.cap_view, vok = create_image_view(e, rs0.cap_img, .B8G8R8A8_UNORM); !vok {
+			fmt.eprintln("specula: CreateImageView(win_cap) failed")
+			return false
+		}
+		for ri in 1..<ENC_RING {
+			e.ring[ri].cap_img = rs0.cap_img
+			e.ring[ri].cap_view = rs0.cap_view
+		}
 
-			hprops := vk.MemoryWin32HandlePropertiesKHR{sType = .MEMORY_WIN32_HANDLE_PROPERTIES_KHR}
-			if r := vk.GetMemoryWin32HandlePropertiesKHR(e.dev, htype, vk.HANDLE(handles[ri]), &hprops); r != .SUCCESS {
-				fmt.eprintfln("specula: GetMemoryWin32HandlePropertiesKHR[%d] failed: %v", ri, r)
+		// Import shared ID3D11Fence as a Vulkan timeline semaphore for GPU-to-GPU sync
+		if fence_handle != nil {
+			tci := vk.SemaphoreTypeCreateInfo{sType = .SEMAPHORE_TYPE_CREATE_INFO, semaphoreType = .TIMELINE, initialValue = 0}
+			sci := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO, pNext = &tci}
+			if r := vk.CreateSemaphore(e.dev, &sci, nil, &e.win_sync_sem); r != .SUCCESS {
+				fmt.eprintfln("specula: CreateSemaphore(timeline) failed: %v", r)
 				return false
 			}
-			mr: vk.MemoryRequirements
-			vk.GetImageMemoryRequirements(e.dev, rs.cap_img, &mr)
-			mt, mok := find_mem_type(&e.mem_props, mr.memoryTypeBits & hprops.memoryTypeBits, true)
-			if !mok {
-				fmt.eprintln("specula: no matching memory type for Win32 shared texture")
-				return false
+			simp := vk.ImportSemaphoreWin32HandleInfoKHR {
+				sType = .IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR, semaphore = e.win_sync_sem,
+				handleType = {.D3D11_FENCE}, handle = vk.HANDLE(fence_handle),
 			}
-
-			ded := vk.MemoryDedicatedAllocateInfo{sType = .MEMORY_DEDICATED_ALLOCATE_INFO, image = rs.cap_img}
-			imp := vk.ImportMemoryWin32HandleInfoKHR {
-				sType      = .IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
-				pNext      = &ded,
-				handleType = htype,
-				handle     = vk.HANDLE(handles[ri]),
-			}
-			ai := vk.MemoryAllocateInfo {
-				sType           = .MEMORY_ALLOCATE_INFO,
-				pNext           = &imp,
-				allocationSize  = mr.size,
-				memoryTypeIndex = mt,
-			}
-			if r := vk.AllocateMemory(e.dev, &ai, nil, &rs.cap_mem); r != .SUCCESS {
-				fmt.eprintfln("specula: AllocateMemory(win_cap[%d]) failed: %v", ri, r)
-				return false
-			}
-			if r := vk.BindImageMemory(e.dev, rs.cap_img, rs.cap_mem, 0); r != .SUCCESS {
-				fmt.eprintfln("specula: BindImageMemory(win_cap[%d]) failed: %v", ri, r)
-				return false
-			}
-
-			vok: bool
-			if rs.cap_view, vok = create_image_view(e, rs.cap_img, .B8G8R8A8_UNORM); !vok {
-				fmt.eprintfln("specula: CreateImageView(win_cap[%d]) failed", ri)
+			if r := vk.ImportSemaphoreWin32HandleKHR(e.dev, &simp); r != .SUCCESS {
+				fmt.eprintfln("specula: ImportSemaphoreWin32HandleKHR failed: %v", r)
 				return false
 			}
 		}
@@ -1380,7 +1383,7 @@ vk_enc_wait_next_slot :: proc(e: ^Vk_Encoder) -> (ri: u32, ok: bool) {
 
 // Convert cap_img/kms_slot -> ring[slot].nv12_src (async compute) and submit async NVENC encode!
 // Returns immediately once submitted (harvester thread waits on enc_fence & streams to MP4 asynchronously!).
-vk_enc_encode_frame :: proc(e: ^Vk_Encoder, pts_ns: i64, out: ^mp4.Writer, kms_slot := -1, cur := Cursor_Overlay{}) -> bool {
+vk_enc_encode_frame :: proc(e: ^Vk_Encoder, pts_ns: i64, out: ^mp4.Writer, kms_slot := -1, cur := Cursor_Overlay{}, win_wait_val: u64 = 0) -> bool {
 	ri, slot_ok := vk_enc_wait_next_slot(e)
 	if !slot_ok do return false
 	rs := &e.ring[ri]
@@ -1411,12 +1414,27 @@ vk_enc_encode_frame :: proc(e: ^Vk_Encoder, pts_ns: i64, out: ^mp4.Writer, kms_s
 		}
 	}
 
+	wait_sems := [1]vk.Semaphore{e.win_sync_sem}
+	wait_stages := [1]vk.PipelineStageFlags{{.COMPUTE_SHADER}}
+	wait_vals := [1]u64{win_wait_val}
+	sig_sems := [2]vk.Semaphore{rs.comp_done_sem, e.win_sync_sem}
+	sig_vals := [2]u64{0, win_wait_val + 1}
+	use_win_tl := win_wait_val > 0 && e.win_sync_sem != 0
+	tl_info := vk.TimelineSemaphoreSubmitInfo {
+		sType = .TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		waitSemaphoreValueCount = 1, pWaitSemaphoreValues = &wait_vals[0],
+		signalSemaphoreValueCount = 2, pSignalSemaphoreValues = &sig_vals[0],
+	}
 	comp_sub := vk.SubmitInfo {
 		sType                = .SUBMIT_INFO,
+		pNext                = use_win_tl ? &tl_info : nil,
+		waitSemaphoreCount   = use_win_tl ? 1 : 0,
+		pWaitSemaphores      = use_win_tl ? &wait_sems[0] : nil,
+		pWaitDstStageMask    = use_win_tl ? &wait_stages[0] : nil,
 		commandBufferCount   = 1,
 		pCommandBuffers      = &comp_cmd,
-		signalSemaphoreCount = 1,
-		pSignalSemaphores    = &rs.comp_done_sem,
+		signalSemaphoreCount = use_win_tl ? 2 : 1,
+		pSignalSemaphores    = &sig_sems[0],
 	}
 	if r := vk.QueueSubmit(e.compute_queue, 1, &comp_sub, 0); r != .SUCCESS {
 		fmt.eprintfln("specula: compute QueueSubmit failed: %v", r)
@@ -1683,10 +1701,13 @@ vk_enc_destroy :: proc(e: ^Vk_Encoder) {
 			if rs.nv12_y_view != 0 do vk.DestroyImageView(e.dev, rs.nv12_y_view, nil)
 			if rs.nv12_src_img != 0 do vk.DestroyImage(e.dev, rs.nv12_src_img, nil)
 			if rs.nv12_src_mem != 0 do vk.FreeMemory(e.dev, rs.nv12_src_mem, nil)
-			if rs.cap_view != 0 do vk.DestroyImageView(e.dev, rs.cap_view, nil)
-			if rs.cap_img != 0 do vk.DestroyImage(e.dev, rs.cap_img, nil)
-			if rs.cap_mem != 0 do vk.FreeMemory(e.dev, rs.cap_mem, nil)
+			if ri == 0 || rs.cap_view != e.ring[0].cap_view {
+				if rs.cap_view != 0 do vk.DestroyImageView(e.dev, rs.cap_view, nil)
+				if rs.cap_img != 0 do vk.DestroyImage(e.dev, rs.cap_img, nil)
+				if rs.cap_mem != 0 do vk.FreeMemory(e.dev, rs.cap_mem, nil)
+			}
 		}
+		if e.win_sync_sem != 0 do vk.DestroySemaphore(e.dev, e.win_sync_sem, nil)
 		if e.enc_pool != 0 do vk.DestroyCommandPool(e.dev, e.enc_pool, nil)
 		if e.comp_pool != 0 do vk.DestroyCommandPool(e.dev, e.comp_pool, nil)
 		if e.desc_pool != 0 do vk.DestroyDescriptorPool(e.dev, e.desc_pool, nil)
