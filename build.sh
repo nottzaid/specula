@@ -32,11 +32,14 @@ case "$cmd" in
 			-ld3d11 -ldxgi -lole32 -luuid -lkernel32 -ladvapi32 -lshell32 -luser32 -lbcrypt -lws2_32 -lsynchronization -lntdll
 		rm -f specula_win.obj
 		;;
+	gate)
+		"$ODIN" build tools -out:specula-gate -o:speed
+		;;
 	clean)
-		rm -f specula specula.exe specula_win.obj shaders/bgra_to_nv12.spv
+		rm -f specula specula.exe specula-gate specula_win.obj shaders/bgra_to_nv12.spv
 		;;
 	*)
-		echo "usage: $0 [linux|install|win|clean]" >&2
+		echo "usage: $0 [linux|install|win|gate|clean]" >&2
 		exit 1
 		;;
 esac
