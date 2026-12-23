@@ -659,8 +659,8 @@ when ODIN_OS == .Linux {
 	}
 } else when ODIN_OS == .Windows {
 	// Zero-copy import of 1 shared D3D11 DXGI texture + 1 ID3D11Fence timeline semaphore (0us CPU sync, -8 MiB VRAM!).
-	vk_enc_import_win32 :: proc(e: ^Vk_Encoder, width, height: u32, tex_handle: rawptr, is_nt: bool, fence_handle: rawptr) -> bool {
-		htype: vk.ExternalMemoryHandleTypeFlags = is_nt ? {.D3D11_TEXTURE} : {.D3D11_TEXTURE_KMT}
+	vk_enc_import_win32 :: proc(e: ^Vk_Encoder, width, height: u32, tex_handle, fence_handle: rawptr) -> bool {
+		htype: vk.ExternalMemoryHandleTypeFlags = {.D3D11_TEXTURE}
 		ext_ci := vk.ExternalMemoryImageCreateInfo{sType = .EXTERNAL_MEMORY_IMAGE_CREATE_INFO, handleTypes = htype}
 		ci := vk.ImageCreateInfo {
 			sType = .IMAGE_CREATE_INFO, pNext = &ext_ci, imageType = .D2, format = .B8G8R8A8_UNORM,
@@ -706,21 +706,19 @@ when ODIN_OS == .Linux {
 		}
 
 		// Import shared ID3D11Fence as a Vulkan timeline semaphore for GPU-to-GPU sync
-		if fence_handle != nil {
-			tci := vk.SemaphoreTypeCreateInfo{sType = .SEMAPHORE_TYPE_CREATE_INFO, semaphoreType = .TIMELINE, initialValue = 0}
-			sci := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO, pNext = &tci}
-			if r := vk.CreateSemaphore(e.dev, &sci, nil, &e.win_sync_sem); r != .SUCCESS {
-				fmt.eprintfln("specula: CreateSemaphore(timeline) failed: %v", r)
-				return false
-			}
-			simp := vk.ImportSemaphoreWin32HandleInfoKHR {
-				sType = .IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR, semaphore = e.win_sync_sem,
-				handleType = {.D3D11_FENCE}, handle = vk.HANDLE(fence_handle),
-			}
-			if r := vk.ImportSemaphoreWin32HandleKHR(e.dev, &simp); r != .SUCCESS {
-				fmt.eprintfln("specula: ImportSemaphoreWin32HandleKHR failed: %v", r)
-				return false
-			}
+		tci := vk.SemaphoreTypeCreateInfo{sType = .SEMAPHORE_TYPE_CREATE_INFO, semaphoreType = .TIMELINE, initialValue = 0}
+		sci := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO, pNext = &tci}
+		if r := vk.CreateSemaphore(e.dev, &sci, nil, &e.win_sync_sem); r != .SUCCESS {
+			fmt.eprintfln("specula: CreateSemaphore(timeline) failed: %v", r)
+			return false
+		}
+		simp := vk.ImportSemaphoreWin32HandleInfoKHR {
+			sType = .IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR, semaphore = e.win_sync_sem,
+			handleType = {.D3D11_FENCE}, handle = vk.HANDLE(fence_handle),
+		}
+		if r := vk.ImportSemaphoreWin32HandleKHR(e.dev, &simp); r != .SUCCESS {
+			fmt.eprintfln("specula: ImportSemaphoreWin32HandleKHR failed: %v", r)
+			return false
 		}
 		return true
 	}

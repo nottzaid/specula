@@ -59,13 +59,11 @@ DXGI_Cap :: struct {
 	copy_fence:     rawptr,
 	dupl:           ^dxgi.IOutputDuplication,
 	shared_tex:     ^d3d11.ITexture2D,
-	copy_ev:        ^d3d11.IQuery,
 	shared_handle:  rawptr,
 	fence_handle:   rawptr,
 	fence_val:      u64,
 	luid:           [8]u8,
 	has_luid:       bool,
-	is_nt_handle:   bool,
 	width:          u32,
 	height:         u32,
 	refresh_hz:     u32,
@@ -137,7 +135,7 @@ monotonic_ns :: proc() -> i64 {
 
 @(private = "file")
 dxgi_close_handles :: proc(c: ^DXGI_Cap) {
-	if c.is_nt_handle && c.shared_handle != nil {
+	if c.shared_handle != nil {
 		win32.CloseHandle(win32.HANDLE(c.shared_handle))
 		c.shared_handle = nil
 	}
@@ -152,7 +150,6 @@ dxgi_cap_close :: proc(c: ^DXGI_Cap) {
 	dxgi_close_handles(c)
 	com_release(c.copy_fence)
 	com_release(c.ctx4)
-	if c.copy_ev != nil do c.copy_ev->Release()
 	if c.shared_tex != nil do c.shared_tex->Release()
 	if c.dupl != nil do c.dupl->Release()
 	if c.output1 != nil do c.output1->Release()
@@ -245,61 +242,43 @@ dxgi_cap_init_device :: proc(c: ^DXGI_Cap) -> bool {
 		return false
 	}
 
-	// 1 single shared VRAM texture (8 MiB @ 1080p) synced GPU-to-GPU via ID3D11Fence!
+	// 1 shared VRAM texture (8 MiB @ 1080p) synced GPU-to-GPU via D3D11.5 ID3D11Fence
 	td := d3d11.TEXTURE2D_DESC {
 		Width = c.width, Height = c.height, MipLevels = 1, ArraySize = 1,
 		Format = .B8G8R8A8_UNORM, SampleDesc = {Count = 1},
 		Usage = .DEFAULT, BindFlags = {.SHADER_RESOURCE}, MiscFlags = {.SHARED_NTHANDLE},
 	}
-	try_nt := true
-	hr = c.dev->CreateTexture2D(&td, nil, &c.shared_tex)
-	if win32.FAILED(hr) {
-		try_nt = false
-		td.MiscFlags = {.SHARED}
-		hr = c.dev->CreateTexture2D(&td, nil, &c.shared_tex)
-	}
-	if win32.FAILED(hr) {
+	if hr = c.dev->CreateTexture2D(&td, nil, &c.shared_tex); win32.FAILED(hr) {
 		fmt.eprintfln("specula: CreateTexture2D(shared) failed: 0x%08x", u32(hr))
 		return false
 	}
+	r1: ^dxgi.IResource1
+	if win32.FAILED(c.shared_tex->QueryInterface(dxgi.IResource1_UUID, (^rawptr)(&r1))) do return false
 	h: win32.HANDLE
-	if try_nt {
-		r1: ^dxgi.IResource1
-		if win32.FAILED(c.shared_tex->QueryInterface(dxgi.IResource1_UUID, (^rawptr)(&r1))) do return false
-		hr = r1->CreateSharedHandle(nil, {.READ}, nil, &h)
-		r1->Release()
-	} else {
-		r0: ^dxgi.IResource
-		if win32.FAILED(c.shared_tex->QueryInterface(dxgi.IResource_UUID, (^rawptr)(&r0))) do return false
-		hr = r0->GetSharedHandle(&h)
-		r0->Release()
-	}
+	hr = r1->CreateSharedHandle(nil, {.READ}, nil, &h)
+	r1->Release()
 	if win32.FAILED(hr) || h == nil {
-		fmt.eprintfln("specula: shared handle export failed: 0x%08x", u32(hr))
+		fmt.eprintfln("specula: CreateSharedHandle(tex) failed: 0x%08x", u32(hr))
 		return false
 	}
 	c.shared_handle = rawptr(h)
-	c.is_nt_handle = try_nt
 
-	// D3D11.5 shared timeline fence for 0us GPU-to-GPU sync (fallback to EVENT query only if pre-1703 Win10)
 	dev5: rawptr
-	if win32.SUCCEEDED(c.dev->QueryInterface(&IID_ID3D11Device5, &dev5)) {
-		if win32.SUCCEEDED(c.ctx->QueryInterface(&IID_ID3D11DeviceContext4, &c.ctx4)) {
-			fh: win32.HANDLE
-			if win32.SUCCEEDED(d3d11_create_fence(dev5, 0, 0x2, &c.copy_fence)) &&
-			   win32.SUCCEEDED(d3d11_fence_share(c.copy_fence, &fh)) && fh != nil {
-				c.fence_handle = rawptr(fh)
-			} else {
-				com_release(c.copy_fence); c.copy_fence = nil
-				com_release(c.ctx4); c.ctx4 = nil
-			}
-		}
+	if win32.FAILED(c.dev->QueryInterface(&IID_ID3D11Device5, &dev5)) ||
+	   win32.FAILED(c.ctx->QueryInterface(&IID_ID3D11DeviceContext4, &c.ctx4)) {
 		com_release(dev5)
+		fmt.eprintln("specula: ID3D11Device5 / DeviceContext4 required (Win10 1703+)")
+		return false
 	}
-	if c.fence_handle == nil {
-		qd := d3d11.QUERY_DESC{Query = .EVENT}
-		if win32.FAILED(c.dev->CreateQuery(&qd, &c.copy_ev)) do return false
+	fh: win32.HANDLE
+	fok := win32.SUCCEEDED(d3d11_create_fence(dev5, 0, 0x2, &c.copy_fence)) &&
+	       win32.SUCCEEDED(d3d11_fence_share(c.copy_fence, &fh)) && fh != nil
+	com_release(dev5)
+	if !fok {
+		fmt.eprintln("specula: D3D11 shared fence creation failed")
+		return false
 	}
+	c.fence_handle = rawptr(fh)
 	return true
 }
 
@@ -383,7 +362,7 @@ dxgi_cap_acquire :: proc(c: ^DXGI_Cap, allow_initial, want_cursor: bool, timeout
 		c.dupl->ReleaseFrame()
 		if !want_cursor || !cur_changed || !c.has_frame do return 0, 0
 		// Reuse last shared_tex; Vulkan waits on current fence_val (already signaled) and advances it by +1
-		return 2, c.copy_fence != nil ? c.fence_val : 0
+		return 2, c.fence_val
 	}
 
 	ok := false
@@ -392,18 +371,12 @@ dxgi_cap_acquire :: proc(c: ^DXGI_Cap, allow_initial, want_cursor: bool, timeout
 		fd: d3d11.TEXTURE2D_DESC
 		frame_tex->GetDesc(&fd)
 		if fd.Width == c.width && fd.Height == c.height {
-			if c.copy_fence != nil && c.fence_val > 0 {
-				d3d11_ctx4_wait(c.ctx4, c.copy_fence, c.fence_val)
-			}
+			if c.fence_val > 0 do d3d11_ctx4_wait(c.ctx4, c.copy_fence, c.fence_val)
 			c.ctx->CopyResource(c.shared_tex, frame_tex)
-			if c.copy_fence != nil {
-				c.fence_val += 1
-				d3d11_ctx4_signal(c.ctx4, c.copy_fence, c.fence_val)
-				wait_val = c.fence_val
-			} else {
-				c.ctx->End(c.copy_ev)
-			}
+			c.fence_val += 1
+			d3d11_ctx4_signal(c.ctx4, c.copy_fence, c.fence_val)
 			c.ctx->Flush()
+			wait_val = c.fence_val
 			ok = true
 		}
 		frame_tex->Release()
@@ -412,12 +385,6 @@ dxgi_cap_acquire :: proc(c: ^DXGI_Cap, allow_initial, want_cursor: bool, timeout
 	c.dupl->ReleaseFrame()
 	if !ok do return 0, 0
 
-	if c.copy_fence == nil {
-		done: win32.BOOL
-		for c.ctx->GetData(c.copy_ev, &done, size_of(done), {}) == win32.S_FALSE {
-			win32.SwitchToThread()
-		}
-	}
 	c.has_frame = true
 	return 1, wait_val
 }
@@ -469,7 +436,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 	}
 	if !dxgi_ok || !vk_job.ok do return false
 
-	if !vk_enc_import_win32(&enc, cap.width, cap.height, cap.shared_handle, cap.is_nt_handle, cap.fence_handle) {
+	if !vk_enc_import_win32(&enc, cap.width, cap.height, cap.shared_handle, cap.fence_handle) {
 		return false
 	}
 	dxgi_close_handles(&cap)
@@ -533,7 +500,7 @@ run_capture_loop :: proc(cfg: ^Config) -> bool {
 			fmt.eprintln("specula: encode frame failed")
 			break
 		}
-		if wait_val > 0 do cap.fence_val = wait_val + 1
+		cap.fence_val = wait_val + 1
 		last_frame_ns = pts_ns
 	}
 
