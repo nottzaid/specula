@@ -67,12 +67,13 @@ monotonic_ns :: proc() -> i64 {
 }
 
 drm_fmt_to_vk :: proc(drm_fmt: u32) -> vk.Format {
-	// XB24 (0x34324258) / AB24 (0x34324241) -> R8G8B8A8_UNORM
-	if drm_fmt == 0x34324258 || drm_fmt == 0x34324241 {
-		return .R8G8B8A8_UNORM
+	switch drm_fmt {
+	case 0x34324258, 0x34324241: return .R8G8B8A8_UNORM           // XB24 / AB24
+	case 0x30334258, 0x30334241: return .A2B10G10R10_UNORM_PACK32 // XB30 / AB30
+	case 0x30335258, 0x30335241: return .A2R10G10B10_UNORM_PACK32 // XR30 / AR30
+	case 0x48344258, 0x48344241: return .R16G16B16A16_SFLOAT      // XB4H / AB4H
+	case:                        return .B8G8R8A8_UNORM           // XR24 / AR24
 	}
-	// XR24 (0x34325258) / AR24 (0x34325241) -> B8G8R8A8_UNORM
-	return .B8G8R8A8_UNORM
 }
 
 @(private = "file")
@@ -91,7 +92,7 @@ kms_resolve_slot :: proc(enc: ^Vk_Encoder, kms: ^KMS_Cap, fb_id: u32, warned: ^b
 		}
 		return -1
 	}
-	sidx, sok := vk_enc_kms_import_slot(enc, fb_id, exp.width, exp.height, drm_fmt_to_vk(exp.drm_fmt), exp.modifier, exp.pitch, exp.offset, exp.dmabuf_fd)
+	sidx, sok := vk_enc_kms_import_slot(enc, fb_id, exp.width, exp.height, drm_fmt_to_vk(exp.drm_fmt), exp.modifier, exp.plane_count, exp.pitches, exp.offsets, exp.dmabuf_fd)
 	if !sok do return -1
 	warned^ = false
 	return sidx
@@ -103,7 +104,7 @@ kms_resolve_cursor :: proc(enc: ^Vk_Encoder, kms: ^KMS_Cap, cs: KMS_Cursor_State
 	if cs.fb_id != enc.cur_fb_id {
 		cexp, cok := kms_cap_export_fb(kms, cs.fb_id)
 		if !cok do return {}
-		vk_enc_set_cursor_dmabuf(enc, cs.fb_id, cexp.width, cexp.height, drm_fmt_to_vk(cexp.drm_fmt), cexp.modifier, cexp.pitch, cexp.offset, cexp.dmabuf_fd)
+		vk_enc_set_cursor_dmabuf(enc, cs.fb_id, cexp.width, cexp.height, drm_fmt_to_vk(cexp.drm_fmt), cexp.modifier, cexp.plane_count, cexp.pitches, cexp.offsets, cexp.dmabuf_fd)
 	}
 	if enc.cur_img == 0 || enc.cur_fb_id != cs.fb_id do return {}
 	return {x = cs.x, y = cs.y, w = enc.cur_w, h = enc.cur_h, active = true}
