@@ -422,12 +422,7 @@ when ODIN_OS == .Linux {
 			if am == 0x00ffffffffffffff do continue
 			if ncommon >= 32 do break
 			for vm in vk_mods {
-				if vm.drmFormatModifier != am || .SAMPLED_IMAGE not_in vm.drmFormatModifierTilingFeatures do continue
-				// wl_buffer creation via zwp_linux_dmabuf_v1 attaches a single fd for
-				// plane 0, so compositors reject multi-plane modifiers (e.g. AMD
-				// displayable DCC). The KMS path imports the scanout buffer directly
-				// and supports them; here only single-plane modifiers are usable.
-				if vm.drmFormatModifierPlaneCount != 1 do continue
+				if vm.drmFormatModifier != am || .SAMPLED_IMAGE not_in vm.drmFormatModifierTilingFeatures || vm.drmFormatModifierPlaneCount != 1 do continue
 				common[ncommon] = am
 				ncommon += 1
 				break
@@ -523,86 +518,19 @@ when ODIN_OS == .Linux {
 		width, height: u32,
 		vk_fmt: vk.Format,
 		mod: u64,
-		pitch, offset: u32,
+		plane_count: u32,
+		pitches, offsets: [4]u32,
 		dmabuf_fd: c.int,
 	) -> (img: vk.Image, dmem: vk.DeviceMemory, view: vk.ImageView, ok: bool) {
-		// A DRM modifier may describe several memory planes (e.g. AMD displayable
-		// DCC: one data plane plus two metadata planes) and the explicit create
-		// info needs a layout for every one of them. Query the plane count from
-		// the physical device, then read each plane's layout from a throwaway
-		// non-external image created with the same modifier.
-		plane_count := u32(1)
+		nplanes := clamp(plane_count, 1, 4)
 		plane_layouts: [4]vk.SubresourceLayout
-		plane_layouts[0] = {offset = vk.DeviceSize(offset), rowPitch = vk.DeviceSize(pitch)}
-		{
-			mod_list := vk.DrmFormatModifierPropertiesListEXT {
-				sType = .DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-			}
-			fp2 := vk.FormatProperties2 {
-				sType = .FORMAT_PROPERTIES_2,
-				pNext = &mod_list,
-			}
-			vk.GetPhysicalDeviceFormatProperties2(e.phys_dev, vk_fmt, &fp2)
-			vk_mods := make([]vk.DrmFormatModifierPropertiesEXT, mod_list.drmFormatModifierCount)
-			defer delete(vk_mods)
-			if len(vk_mods) > 0 {
-				mod_list.pDrmFormatModifierProperties = raw_data(vk_mods)
-				vk.GetPhysicalDeviceFormatProperties2(e.phys_dev, vk_fmt, &fp2)
-				for vm in vk_mods {
-					if vm.drmFormatModifier == mod {
-						if vm.drmFormatModifierPlaneCount > 0 do plane_count = vm.drmFormatModifierPlaneCount
-						break
-					}
-				}
-			}
-			if plane_count > 1 {
-				mod_ref := mod
-				ml_ci := vk.ImageDrmFormatModifierListCreateInfoEXT {
-					sType                  = .IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
-					drmFormatModifierCount = 1,
-					pDrmFormatModifiers    = &mod_ref,
-				}
-				draft_ci := vk.ImageCreateInfo {
-					sType         = .IMAGE_CREATE_INFO,
-					pNext         = &ml_ci,
-					imageType     = .D2,
-					format        = vk_fmt,
-					extent        = {width, height, 1},
-					mipLevels     = 1,
-					arrayLayers   = 1,
-					samples       = {._1},
-					tiling        = .DRM_FORMAT_MODIFIER_EXT,
-					usage         = {.SAMPLED},
-					sharingMode   = .EXCLUSIVE,
-					initialLayout = .UNDEFINED,
-				}
-				draft: vk.Image
-				if vk.CreateImage(e.dev, &draft_ci, nil, &draft) == .SUCCESS {
-					chosen := vk.ImageDrmFormatModifierPropertiesEXT {
-						sType = .IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
-					}
-					if vk.GetImageDrmFormatModifierPropertiesEXT(e.dev, draft, &chosen) == .SUCCESS && chosen.drmFormatModifier == mod {
-						aspects := [4]vk.ImageAspectFlags {
-							{.MEMORY_PLANE_0_EXT},
-							{.MEMORY_PLANE_1_EXT},
-							{.MEMORY_PLANE_2_EXT},
-							{.MEMORY_PLANE_3_EXT},
-						}
-						for i in 0 ..< int(plane_count) {
-							sub := vk.ImageSubresource{aspectMask = aspects[i]}
-							lay: vk.SubresourceLayout
-							vk.GetImageSubresourceLayout(e.dev, draft, &sub, &lay)
-							plane_layouts[i] = lay
-						}
-					}
-					vk.DestroyImage(e.dev, draft, nil)
-				}
-			}
+		for i in 0 ..< nplanes {
+			plane_layouts[i] = {offset = vk.DeviceSize(offsets[i]), rowPitch = vk.DeviceSize(pitches[i])}
 		}
 		mod_ci := vk.ImageDrmFormatModifierExplicitCreateInfoEXT {
 			sType                       = .IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
 			drmFormatModifier           = mod,
-			drmFormatModifierPlaneCount = plane_count,
+			drmFormatModifierPlaneCount = nplanes,
 			pPlaneLayouts               = &plane_layouts[0],
 		}
 		ext_ci := vk.ExternalMemoryImageCreateInfo {
@@ -667,7 +595,8 @@ when ODIN_OS == .Linux {
 		width, height: u32,
 		vk_fmt: vk.Format,
 		mod: u64,
-		pitch, offset: u32,
+		plane_count: u32,
+		pitches, offsets: [4]u32,
 		dmabuf_fd: c.int,
 	) -> bool {
 		if e.cur_view != 0 && e.cur_fb_id == fb_id {
@@ -676,7 +605,7 @@ when ODIN_OS == .Linux {
 		}
 		vk_enc_drain(e)
 		destroy_cursor_res(e)
-		img, dmem, view, ok := vk_import_dmabuf_image(e, width, height, vk_fmt, mod, pitch, offset, dmabuf_fd)
+		img, dmem, view, ok := vk_import_dmabuf_image(e, width, height, vk_fmt, mod, plane_count, pitches, offsets, dmabuf_fd)
 		if !ok do return false
 		e.cur_img, e.cur_mem, e.cur_view = img, dmem, view
 		e.cur_fb_id, e.cur_w, e.cur_h = fb_id, width, height
@@ -692,7 +621,8 @@ when ODIN_OS == .Linux {
 		width, height: u32,
 		vk_fmt: vk.Format,
 		mod: u64,
-		pitch, offset: u32,
+		plane_count: u32,
+		pitches, offsets: [4]u32,
 		dmabuf_fd: c.int,
 	) -> (slot_idx: int, ok: bool) {
 		for i in 0..<KMS_CACHE_SLOTS {
@@ -713,7 +643,7 @@ when ODIN_OS == .Linux {
 			s^ = {desc_sets = s.desc_sets, comp_cmds = s.comp_cmds}
 		}
 
-		img, dmem, view, iok := vk_import_dmabuf_image(e, width, height, vk_fmt, mod, pitch, offset, dmabuf_fd)
+		img, dmem, view, iok := vk_import_dmabuf_image(e, width, height, vk_fmt, mod, plane_count, pitches, offsets, dmabuf_fd)
 		if !iok do return -1, false
 		s.img, s.mem, s.view = img, dmem, view
 

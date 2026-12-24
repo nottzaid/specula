@@ -227,14 +227,15 @@ KMS_Cursor_State :: struct {
 }
 
 KMS_FB_Export :: struct {
-	fb_id:     u32,
-	width:     u32,
-	height:    u32,
-	drm_fmt:   u32,
-	modifier:  u64,
-	pitch:     u32,
-	offset:    u32,
-	dmabuf_fd: c.int,
+	fb_id:       u32,
+	width:       u32,
+	height:      u32,
+	drm_fmt:     u32,
+	modifier:    u64,
+	plane_count: u32,
+	pitches:     [4]u32,
+	offsets:     [4]u32,
+	dmabuf_fd:   c.int,
 }
 
 @(private = "file")
@@ -252,6 +253,17 @@ drm_close_gem :: proc(fd: linux.Fd, handle: u32) {
 	if handle == 0 do return
 	arg := DRM_Gem_Close{handle = handle}
 	drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &arg)
+}
+
+@(private = "file")
+drm_close_fb_handles :: proc(fd: linux.Fd, handles: [4]u32) {
+	for i in 0 ..< 4 {
+		h := handles[i]
+		if h == 0 do continue
+		dup := false
+		for j in 0 ..< i do if handles[j] == h do dup = true
+		if !dup do drm_close_gem(fd, h)
+	}
 }
 
 @(private = "file")
@@ -417,7 +429,7 @@ kms_cap_open :: proc(want_output: string) -> (cap: KMS_Cap, needs_cap_sys_admin:
 
 		prime := DRM_Prime_Handle{handle = fb2.handles[0], flags = DRM_CLOEXEC}
 		perr := drm_ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime)
-		drm_close_gem(fd, fb2.handles[0])
+		drm_close_fb_handles(fd, fb2.handles)
 		if perr != .NONE || prime.fd < 0 {
 			linux.close(fd)
 			return {}, false, false
@@ -479,21 +491,33 @@ kms_cap_export_fb :: proc(cap: ^KMS_Cap, fb_id: u32) -> (exp: KMS_FB_Export, ok:
 	if drm_ioctl(cap.fd, DRM_IOCTL_MODE_GETFB2, &fb2) != .NONE || fb2.handles[0] == 0 {
 		return {}, false
 	}
+	plane_count: u32 = 0
+	disjoint := false
+	for i in 0 ..< 4 {
+		if fb2.handles[i] == 0 do break
+		plane_count += 1
+		if fb2.handles[i] != fb2.handles[0] do disjoint = true
+	}
+	if disjoint {
+		drm_close_fb_handles(cap.fd, fb2.handles)
+		return {}, false
+	}
 	prime := DRM_Prime_Handle{handle = fb2.handles[0], flags = DRM_CLOEXEC}
 	perr := drm_ioctl(cap.fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime)
-	drm_close_gem(cap.fd, fb2.handles[0])
+	drm_close_fb_handles(cap.fd, fb2.handles)
 	if perr != .NONE || prime.fd < 0 {
 		return {}, false
 	}
 	return KMS_FB_Export {
-		fb_id     = fb_id,
-		width     = fb2.width,
-		height    = fb2.height,
-		drm_fmt   = fb2.pixel_format,
-		modifier  = (fb2.flags & DRM_MODE_FB_MODIFIERS) != 0 ? fb2.modifier[0] : 0,
-		pitch     = fb2.pitches[0],
-		offset    = fb2.offsets[0],
-		dmabuf_fd = c.int(prime.fd),
+		fb_id       = fb_id,
+		width       = fb2.width,
+		height      = fb2.height,
+		drm_fmt     = fb2.pixel_format,
+		modifier    = (fb2.flags & DRM_MODE_FB_MODIFIERS) != 0 ? fb2.modifier[0] : 0,
+		plane_count = plane_count,
+		pitches     = fb2.pitches,
+		offsets     = fb2.offsets,
+		dmabuf_fd   = c.int(prime.fd),
 	}, true
 }
 
